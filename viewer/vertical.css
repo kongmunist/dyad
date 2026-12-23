@@ -1,0 +1,51 @@
+.settings { margin: -10px 0 22px; font-size: 12px; color: var(--muted); }
+.settings summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.settings[open] { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.settings[open] summary { width: 100%; }
+.settings input { width: 112px; }
+.controls { flex-wrap: wrap; justify-content: flex-end; }
+.range-toggle { display: inline-flex; border: 1px solid #d8dfd9; border-radius: 8px; overflow: hidden; flex-shrink: 0; }
+.range-toggle button { border: 0; border-right: 1px solid #d8dfd9; border-radius: 0; padding: 10px 8px; min-width: 34px; }
+.range-toggle button:last-child { border-right: 0; }
+.range-toggle button[aria-pressed="true"] { background: #176955; color: white; }
+#inputChart, #mouseMap, #timelineScroll, #legend { user-select: none; -webkit-user-select: none; }
+#inputChart { cursor: default; }
+.dashboard-layout { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 24px; align-items: start; }
+.main-column { min-width: 0; display: grid; gap: 24px; }
+.main-column .input-card { margin-top: 0; }
+.sidebar { display: grid; gap: 16px; min-width: 0; align-content: start; }
+.timeline-card { position: sticky; top: 14px; padding: 16px; z-index: 2; }
+.timeline-card .section-heading { margin-bottom: 5px; }
+.timeline-help { font-size: 11px; color: var(--muted); line-height: 1.5; margin: 0 0 10px; }
+.zoom-controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-bottom: 10px; font-size: 11px; color: var(--muted); }
+.zoom-controls button { padding: 3px 9px; font-size: 16px; line-height: 1; }
+#timelineScroll { height: min(68vh, 720px); min-height: 380px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 7px; background: #f8faf6; position: relative; display: grid; grid-template-columns: 72px minmax(0, 1fr); }
+#axis { display: block; position: relative; margin: 0; height: 100%; font-size: 10px; }
+#axis span { position: absolute; right: 7px; transform: translateY(-50%); white-space: nowrap; }
+#axis span:first-child { transform: none; }
+#axis span:last-child { transform: translateY(-100%); }
+.timeline { height: 100%; padding-right: 8px; }
+.unified-track { height: 100%; min-height: 0; border-radius: 0; overflow: visible; background: linear-gradient(to right, #edf1eb, #f5f7f3); }
+.unified-track::before { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(to bottom, transparent 0, transparent calc(100% / 24 - 1px), #dce5db calc(100% / 24 - 1px), #dce5db calc(100% / 24)); pointer-events: none; z-index: 1; }
+.unified-track::before { display: none; }
+.unified-track .block { left: 0; right: 0; top: auto; bottom: auto; width: 100%; min-height: 0; border-radius: 2px; border-bottom: 1px solid #ffffff55; overflow: hidden; }
+.unified-track .block.inferred { background-image: repeating-linear-gradient(135deg, transparent 0, transparent 7px, #ffffff22 7px, #ffffff22 10px) !important; background-blend-mode: screen; }
+.unified-track .block .app-icon { left: 50%; top: 50%; transform: translate(-50%, -50%); }
+#legend { margin-top: 12px; gap: 7px 12px; max-height: 100px; overflow: auto; }
+#legend .app-icon { width: 14px; height: 14px; margin-right: 3px; }
+#legend .legend-dot { margin-right: 3px; }
+@media (max-width: 1050px) { .dashboard-layout { grid-template-columns: minmax(0, 1fr) 245px; } .input-grid { grid-template-columns: 1fr; } }
+@media (max-width: 760px) { .dashboard-layout { grid-template-columns: 1fr; } .sidebar { grid-row: 1; } .timeline-card { position: static; } #timelineScroll { height: 480px; } .input-grid { grid-template-columns: 1fr; } }
+
+/* Leave room between clock labels and activity blocks. */
+#timelineScroll { grid-template-columns: 86px minmax(0, 1fr); column-gap: 14px; padding: 8px 10px 8px 0; }
+#timelineScroll[hidden] { display: none; }
+#axis span { right: 0; }
+.timeline-placeholder { min-height: 180px; display: grid; place-content: center; padding: 24px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 8px; }
+.timeline-placeholder[hidden] { display: none; }
+.timing-graphs canvas, #inputChart { cursor: crosshair; }
+.metric-details { margin-top: 20px; }
+.metric-details summary { cursor: pointer; margin-bottom: 16px; }
+#dailyTimingSection { margin-top: 28px; }
+.movement-summary { padding: 12px 0; line-height: 1.7; }
+#resetRange { color: #96cdb4; border-color: #96cdb4; }

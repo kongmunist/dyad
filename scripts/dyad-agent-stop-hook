@@ -1,0 +1,1813 @@
+#!/usr/bin/env python3
+"""Unified Stop hook for Claude Code, Codex, and Antigravity (CLI + Desktop).
+
+Writes a compact JSON completion event into:
+  ~/Library/Application Support/Dyad/runtime/agent-events/
+so Dyad can track completions, populate the Menu-Bar Unresponded
+Agents inbox with prior context + timestamps + last answer, and dispatch direct
+replies straight to the exact Ghostty split pane or tmux pane.
+
+Always fails open (exits 0; emits `{}` for Antigravity) so it never blocks an agent.
+"""
+
+from __future__ import annotations
+
+import datetime
+import fcntl
+import json
+import os
+import plistlib
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+def _resolve_dyad_data_dir() -> Path:
+    override = os.environ.get("DYAD_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    app_support = Path.home() / "Library" / "Application Support"
+    dyad_dir = app_support / "Dyad"
+    if dyad_dir.exists() or dyad_dir.is_symlink():
+        return dyad_dir
+    legacy_dir = app_support / "Dyad"
+    if legacy_dir.exists() or legacy_dir.is_symlink():
+        return legacy_dir
+    return dyad_dir
+
+
+EVENTS_DIR = _resolve_dyad_data_dir() / "runtime" / "agent-events"
+GHOSTTY_TTY_CACHE_PATH = Path.home() / ".cache" / "dyad" / "ghostty_tty_map.json"
+BUSY_STATE_DIR = Path.home() / ".cache" / "dyad" / "agent_busy"
+BUSY_DEDUP_SECONDS = 300.0
+TAIL_READ_BYTES = 128 * 1024
+DEEP_SCAN_STEPS = (512 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024)
+MAX_PRIOR_CONTEXT_CHARS = 500
+MAX_LAST_ANSWER_CHARS = 1600
+
+KNOWN_APPS = [
+    ("Ghostty.app", "Ghostty", "com.mitchellh.ghostty"),
+    ("Claude.app", "Claude", "com.anthropic.claudefordesktop"),
+    ("Codex.app", "Codex", "com.openai.codex"),
+    ("ChatGPT.app", "ChatGPT", None),
+    ("Cursor.app", "Cursor", "com.todesktop.230313mzl4w4u92"),
+    ("Visual Studio Code.app", "Code", "com.microsoft.VSCode"),
+    ("Terminal.app", "Terminal", "com.apple.Terminal"),
+    ("iTerm.app", "iTerm2", "com.googlecode.iterm2"),
+    ("Warp.app", "Warp", "dev.warp.Warp-Stable"),
+    ("Antigravity.app", "Antigravity", None),
+]
+
+TERM_PROGRAM_MAP = {
+    "ghostty": ("Ghostty", "com.mitchellh.ghostty"),
+    "apple_terminal": ("Terminal", "com.apple.Terminal"),
+    "iterm.app": ("iTerm2", "com.googlecode.iterm2"),
+    "vscode": ("Code", "com.microsoft.VSCode"),
+    "cursor": ("Cursor", "com.todesktop.230313mzl4w4u92"),
+    "warpterminal": ("Warp", "dev.warp.Warp-Stable"),
+}
+
+_STRIP_TAG_BLOCKS_RE = re.compile(
+    r"<(?:system-reminder|local-command-caveat|command-name|command-message|command-args|"
+    r"environment_context|permissions instructions|collaboration_mode|INSTRUCTIONS|"
+    r"SYSTEM_MESSAGE|turn_aborted)[^>]*>.*?</(?:system-reminder|local-command-caveat|"
+    r"command-name|command-message|command-args|environment_context|"
+    r"permissions instructions|collaboration_mode|INSTRUCTIONS|SYSTEM_MESSAGE|turn_aborted)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
+_BOILERPLATE_PREFIXES = (
+    "# agents.md instructions",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<instructions>",
+    "<system_message>",
+    "the following is a <system_message>",
+)
+
+_GHOSTTY_LIST_SCRIPT = """tell application "Ghostty"
+    set outLines to {}
+    repeat with w in windows
+        set wid to (id of w as text)
+        repeat with t in tabs of w
+            set tid to (id of t as text)
+            repeat with trm in terminals of t
+                try
+                    set trmid to (id of trm as text)
+                    set tname to ""
+                    try
+                        set tname to (name of trm as text)
+                    end try
+                    set twd to ""
+                    try
+                        set twd to (working directory of trm as text)
+                    end try
+                    set end of outLines to wid & character id 31 & tid & character id 31 & trmid & character id 31 & tname & character id 31 & twd
+                end try
+            end repeat
+        end repeat
+    end repeat
+    set AppleScript's text item delimiters to linefeed
+    return outLines as text
+end tell"""
+
+_GHOSTTY_PROBE_SCRIPT = """on run argv
+    set needle to item 1 of argv
+    tell application "Ghostty"
+        repeat with w in windows
+            repeat with t in tabs of w
+                repeat with trm in terminals of t
+                    try
+                        if (name of trm as text) is needle then
+                            return (id of w as text) & "|" & (id of t as text) & "|" & (id of trm as text)
+                        end if
+                    end try
+                end repeat
+            end repeat
+        end repeat
+    end tell
+    return ""
+end run"""
+
+
+def walk_ancestors(max_hops: int = 12):
+    """Return list of `(pid, tty, comm)` tuples from parent upward (best-effort, fast)."""
+    rows = []
+    pid = os.getppid()
+    seen = set()
+    for _ in range(max_hops):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        try:
+            out = subprocess.check_output(
+                ["/bin/ps", "-p", str(pid), "-o", "ppid=,tty=,comm="],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.5,
+            ).strip()
+        except Exception:
+            break
+        if not out:
+            break
+        parts = out.split(None, 2)
+        if not parts:
+            break
+        tty = parts[1].strip() if len(parts) > 1 else ""
+        comm = parts[2].strip() if len(parts) > 2 else ""
+        if comm:
+            rows.append((pid, tty, comm))
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            break
+    return rows
+
+
+def read_ancestor_args(ancestors: list) -> list[tuple[int, str, str]]:
+    """Fetch full command-line `args` for already-discovered ancestor PIDs in a single `ps` call."""
+    if not ancestors:
+        return []
+    pids = [str(p) for p, _, _ in ancestors if p > 1]
+    if not pids:
+        return []
+    by_pid: dict[int, str] = {}
+    try:
+        out = subprocess.check_output(
+            ["/bin/ps", "-p", ",".join(pids), "-o", "pid=,args="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.5,
+        )
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                try:
+                    by_pid[int(parts[0])] = parts[1].strip()
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    return [(pid, tty, by_pid.get(pid, comm)) for pid, tty, comm in ancestors]
+
+
+_CLI_AGENT_NAMES = frozenset({"codex", "claude", "agy", "antigravity"})
+_SHELL_WRAPPER_NAMES = frozenset({"sh", "zsh", "bash", "dash", "fish"})
+_DESKTOP_AGENT_APP_MARKERS = (
+    "/ChatGPT.app/",
+    "/Codex.app/",
+    "/Claude.app/",
+    "/Antigravity.app/",
+    "/CodexCLI.app/",
+)
+
+
+def resolve_agent_pid(ancestors: list) -> int:
+    """Return the owning agent process PID (skipping transient `sh -c` hook wrappers)."""
+    for pid, _, comm in ancestors:
+        if pid <= 1:
+            continue
+        base = os.path.basename(comm.strip().lstrip("-")).lower()
+        if base in _SHELL_WRAPPER_NAMES:
+            continue
+        return pid
+    return os.getppid()
+
+
+def _split_cmdline(cmdline: str) -> list[str]:
+    if not cmdline:
+        return []
+    try:
+        return shlex.split(cmdline)
+    except Exception:
+        return cmdline.split()
+
+
+def _extract_cli_agent_and_rest(tokens: list[str]) -> tuple[str, list[str]]:
+    """Return `(normalized_agent_name, rest_args)` even when wrapped via `node`/`bun`/`env` or versioned binary names."""
+    if not tokens:
+        return ("", [])
+    idx = 0
+    while idx < len(tokens):
+        base = os.path.basename(tokens[idx]).lower()
+        if base in ("env", "node", "bun", "deno", "python", "python3"):
+            idx += 1
+            while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
+                idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return ("", [])
+    raw_exe = tokens[idx]
+    if any(marker in raw_exe for marker in _DESKTOP_AGENT_APP_MARKERS):
+        return ("", [])
+    base = os.path.basename(raw_exe).lower()
+    for name in _CLI_AGENT_NAMES:
+        if base == name or base.startswith(name + "-") or base.startswith(name + "."):
+            return (name, tokens[idx + 1 :])
+    return ("", [])
+
+
+def is_non_interactive_cli_command(cmdline: str) -> bool:
+    """Return True for one-shot non-interactive CLI invocations (`codex exec`, `claude -p`, `agy -p`)."""
+    tokens = _split_cmdline(cmdline)
+    exe, rest = _extract_cli_agent_and_rest(tokens)
+    if not exe:
+        return False
+    if exe == "codex":
+        value_flags = {
+            "-c", "-m", "-C", "-s", "-a", "-p", "-o", "-i",
+            "--config", "--model", "--cd", "--sandbox", "--ask-for-approval",
+            "--profile", "--output-last-message", "--output-schema", "--add-dir",
+            "--image", "--color", "--local-provider",
+        }
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--":
+                break
+            if tok.startswith("-"):
+                if tok in value_flags and "=" not in tok:
+                    i += 2
+                else:
+                    i += 1
+                continue
+            return tok in ("exec", "e")
+        return False
+    if exe in ("claude", "agy", "antigravity"):
+        for tok in rest:
+            if tok == "--":
+                break
+            if tok in ("-p", "--print") or tok.startswith("--sdk-url"):
+                return True
+        return False
+    return False
+
+
+def is_nested_agent_subprocess(ancestor_cmds: list) -> bool:
+    """Return True if this hook is running inside a non-interactive batch agent (`codex exec`, `claude -p`, `agy -p`)
+    or a CLI agent spawned as a child of another CLI coding agent (e.g. `agy` invoking `codex` via `run_command`).
+    """
+    seen_cli_agent = False
+    for _, _, cmdline in ancestor_cmds:
+        if is_non_interactive_cli_command(cmdline):
+            return True
+        tokens = _split_cmdline(cmdline)
+        exe, _ = _extract_cli_agent_and_rest(tokens)
+        if exe:
+            if seen_cli_agent:
+                return True
+            seen_cli_agent = True
+    return False
+
+
+def is_antigravity_subagent(
+    agent: str,
+    session_id: str,
+    agy_db_path: Path | None = None,
+    payload: dict | None = None,
+) -> bool:
+    """Return True when an Antigravity conversation is an internal subagent (`parent_conversation_id` set or `nesting_depth > 0`)."""
+    norm = (agent or "").strip().lower()
+    if norm not in ("antigravity", "agy"):
+        return False
+    if isinstance(payload, dict):
+        if str(payload.get("parentConversationId") or payload.get("parent_conversation_id") or "").strip():
+            return True
+        if payload.get("isSubagent") is True or payload.get("is_subagent") is True:
+            return True
+        try:
+            if int(payload.get("nestingDepth") or payload.get("nesting_depth") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    dbp = agy_db_path or (Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db")
+    if not dbp.is_file():
+        return False
+    try:
+        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.1)
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+            sel_cols = ["parent_conversation_id", "nesting_depth"]
+            if "battle_id" in cols:
+                sel_cols.append("battle_id")
+            if "killed" in cols:
+                sel_cols.append("killed")
+            row = con.execute(
+                f"SELECT {', '.join(sel_cols)} FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if row is not None:
+                rmap = dict(zip(sel_cols, row))
+                parent_id = (rmap.get("parent_conversation_id") or "").strip() if isinstance(rmap.get("parent_conversation_id"), str) else ""
+                depth = int(rmap.get("nesting_depth") or 0)
+                battle_id = (rmap.get("battle_id") or "").strip() if isinstance(rmap.get("battle_id"), str) else ""
+                killed = int(rmap.get("killed") or 0)
+                if parent_id or depth > 0 or battle_id or killed != 0:
+                    return True
+            try:
+                prow = con.execute(
+                    "SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                if prow and isinstance(prow[0], str) and prow[0].strip():
+                    return True
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return False
+
+
+def is_claude_background_turn(agent: str, payload: dict | None = None) -> bool:
+    """Return True for Claude Code subagents, sidechains, or headless `sdk-cli` programmatic runs."""
+    if (agent or "").strip().lower() != "claude":
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if str(payload.get("agent_id") or payload.get("agentId") or "").strip():
+        return True
+    if str(payload.get("agent_type") or payload.get("agentType") or "").strip():
+        return True
+    if payload.get("is_sidechain") is True or payload.get("isSidechain") is True:
+        return True
+    tpath_str = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+    if tpath_str:
+        if "/subagents/" in tpath_str:
+            return True
+        tp = Path(tpath_str).expanduser()
+        if tp.is_file():
+            try:
+                with tp.open("rb") as f:
+                    head = f.read(8192).decode("utf-8", errors="ignore")
+                if '"entrypoint":"sdk-cli"' in head or '"entrypoint": "sdk-cli"' in head:
+                    return True
+                if '"isSidechain":true' in head or '"isSidechain": true' in head:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def read_bundle_id_for_comm(comm: str):
+    """Read actual CFBundleIdentifier from the enclosing `.app/Contents/Info.plist` if available."""
+    idx = comm.find(".app/")
+    if idx < 0:
+        return None
+    plist_path = Path(comm[: idx + 4]) / "Contents" / "Info.plist"
+    try:
+        if plist_path.is_file():
+            with plist_path.open("rb") as f:
+                info = plistlib.load(f)
+            bid = info.get("CFBundleIdentifier")
+            if isinstance(bid, str) and bid.strip():
+                return bid.strip()
+    except Exception:
+        pass
+    return None
+
+
+def detect_tty(ancestors: list) -> str:
+    """Return the first real controlling TTY name (e.g. `ttys012`), or empty string."""
+    for _, tty, _ in ancestors:
+        if tty and tty not in ("??", "?"):
+            return tty
+    env_tty = os.environ.get("TTY", "").strip()
+    if env_tty:
+        return Path(env_tty).name
+    return ""
+
+
+def _is_probe_title(title: str) -> bool:
+    s = (title or "").strip()
+    return s.startswith("__dyad_probe_") and s.endswith("__")
+
+
+def _normalize_dir(path_str: str) -> str:
+    if not path_str:
+        return ""
+    try:
+        return os.path.realpath(os.path.expanduser(path_str.strip())).rstrip("/")
+    except Exception:
+        return path_str.strip().rstrip("/")
+
+
+def _load_ghostty_tty_cache(cache_path: Path = GHOSTTY_TTY_CACHE_PATH) -> dict:
+    try:
+        if cache_path.is_file():
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_ghostty_tty_cache(mapping: dict, cache_path: Path = GHOSTTY_TTY_CACHE_PATH) -> None:
+    try:
+        cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(mapping, separators=(",", ":")), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cache_path)
+    except Exception:
+        pass
+
+
+def _list_ghostty_terminals(timeout: float = 0.42) -> list[dict]:
+    """Read-only snapshot of live Ghostty terminals `(windowID, tabID, terminalID, title, cwd)`."""
+    try:
+        res = subprocess.run(
+            ["/usr/bin/osascript", "-e", _GHOSTTY_LIST_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        rows = []
+        for line in res.stdout.splitlines():
+            parts = line.split("\x1f")
+            if len(parts) >= 3 and parts[0] and parts[1] and parts[2]:
+                rows.append({
+                    "ghosttyWindowID": parts[0].strip(),
+                    "ghosttyTabID": parts[1].strip(),
+                    "ghosttyTerminalID": parts[2].strip(),
+                    "title": parts[3].strip() if len(parts) > 3 else "",
+                    "cwd": parts[4].strip() if len(parts) > 4 else "",
+                })
+        return rows
+    except Exception:
+        return []
+
+
+def probe_ghostty_surface(
+    tty: str,
+    cwd: str = "",
+    timeout: float = 0.42,
+    cache_path: Path = GHOSTTY_TTY_CACHE_PATH,
+) -> dict:
+    """Identify the exact Ghostty `(windowID, tabID, terminalID)` for `tty`.
+
+    Prefers ZERO title mutation:
+      1. Cached `tty -> terminalID` validated against live Ghostty terminals.
+      2. Unique `working directory` match across live Ghostty terminals.
+      3. Only when multiple Ghostty terminals share the exact same `cwd` and this TTY is
+         uncached: acquire a per-TTY flock, write a brief OSC 2 marker (NEVER pushing/popping
+         CSI 22;2t / 23;2t title stack), match via AppleScript, cache the mapping, and restore
+         the captured non-probe title (or empty OSC 2 reset if previously stuck/empty).
+    """
+    if not tty or tty in ("??", "?") or os.environ.get("DYAD_DISABLE_GHOSTTY_PROBE") == "1":
+        return {}
+    tty_name = Path(tty).name
+    dev_path = f"/dev/{tty_name}"
+    if not os.path.exists(dev_path):
+        return {}
+
+    live = _list_ghostty_terminals(timeout=timeout)
+    by_tid = {row["ghosttyTerminalID"]: row for row in live}
+
+    # 1. Fast path: TTY already mapped to a still-live Ghostty terminal -> zero title mutation!
+    cache = _load_ghostty_tty_cache(cache_path)
+    cached_tid = cache.get(tty_name)
+    if isinstance(cached_tid, str) and cached_tid in by_tid:
+        row = by_tid[cached_tid]
+        return {
+            "ghosttyWindowID": row["ghosttyWindowID"],
+            "ghosttyTabID": row["ghosttyTabID"],
+            "ghosttyTerminalID": row["ghosttyTerminalID"],
+        }
+
+    # 2. Provisional fast path: unique `working directory` match -> zero title mutation,
+    #    ONLY if that terminal isn't already verified as belonging to a different TTY, and
+    #    NEVER persisted into `ghostty_tty_map.json` (only verified OSC 2 TTY probes persist).
+    norm_cwd = _normalize_dir(cwd)
+    if norm_cwd and live:
+        cwd_matches = [r for r in live if _normalize_dir(r.get("cwd", "")) == norm_cwd]
+        if len(cwd_matches) == 1:
+            row = cwd_matches[0]
+            tid = row["ghosttyTerminalID"]
+            owned_by_other_tty = any(
+                k != tty_name and v == tid and os.path.exists(f"/dev/{k}")
+                for k, v in cache.items()
+            )
+            if not owned_by_other_tty:
+                return {
+                    "ghosttyWindowID": row["ghosttyWindowID"],
+                    "ghosttyTabID": row["ghosttyTabID"],
+                    "ghosttyTerminalID": row["ghosttyTerminalID"],
+                }
+
+    # 3. Ambiguous multi-pane cwd & uncached TTY: serialize per TTY and do a single clean OSC 2 probe.
+    lock_fd = -1
+    fd = -1
+    tag = f"__dyad_probe_{os.getpid()}_{time.time_ns() % 1000000}__"
+    restore_title = ""
+    try:
+        try:
+            lock_fd = os.open(f"/tmp/dyad-ghostty-probe-{tty_name}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # Another hook is already probing this TTY; skip probing instead of overlapping titles!
+            return {}
+
+        fd = os.open(dev_path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        os.write(fd, f"\x1b]2;{tag}\x07".encode("utf-8"))
+        time.sleep(0.035)
+        res = subprocess.run(
+            ["/usr/bin/osascript", "-e", _GHOSTTY_PROBE_SCRIPT, "--", tag],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode == 0:
+            raw = res.stdout.strip()
+            parts = [p.strip() for p in raw.split("|")]
+            if len(parts) == 3 and all(parts):
+                matched = {
+                    "ghosttyWindowID": parts[0],
+                    "ghosttyTabID": parts[1],
+                    "ghosttyTerminalID": parts[2],
+                }
+                prev_row = by_tid.get(parts[2])
+                if prev_row:
+                    prev_title = prev_row.get("title", "")
+                    if prev_title and not _is_probe_title(prev_title):
+                        restore_title = re.sub(r"[\x00-\x1f\x7f]", "", prev_title)
+                cache = {k: v for k, v in cache.items() if v != parts[2]}
+                cache[tty_name] = parts[2]
+                _save_ghostty_tty_cache(cache, cache_path)
+                return matched
+    except Exception:
+        return {}
+    finally:
+        if fd >= 0:
+            try:
+                # Restore clean non-probe title (or empty OSC 2 reset to dynamic shell/cwd title).
+                # Never send CSI 23;2t, which can pop an older probe title back onto the tab.
+                os.write(fd, f"\x1b]2;{restore_title}\x07".encode("utf-8"))
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        if lock_fd >= 0:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            except Exception:
+                pass
+    return {}
+
+
+_GENERIC_GHOSTTY_TITLES = frozenset({
+    "", "dagy", "agy", "zsh", "bash", "fish", "sh", "ghostty", "terminal",
+    "codex", "claude", "chatgpt", "antigravity", "gemini",
+})
+
+
+def probe_ghostty_surface_without_tty(
+    cwd: str = "",
+    window_title: str = "",
+    timeout: float = 0.42,
+) -> dict:
+    """Read-only Ghostty terminal lookup for daemonized CLI sessions (e.g. `codex app-server --managed-daemon`)
+    that lack a controlling TTY. Matches unambiguously by `(window_title, cwd)` or unique `cwd` with zero title mutation.
+    """
+    if os.environ.get("DYAD_DISABLE_GHOSTTY_PROBE") == "1":
+        return {}
+    live = _list_ghostty_terminals(timeout=timeout)
+    if not live:
+        return {}
+    norm_cwd = _normalize_dir(cwd)
+    clean_title = (window_title or "").strip().lower()
+    if clean_title and clean_title not in _GENERIC_GHOSTTY_TITLES:
+        title_matches = [r for r in live if clean_title in (r.get("title") or "").lower()]
+        if len(title_matches) > 1 and norm_cwd:
+            narrowed = [r for r in title_matches if _normalize_dir(r.get("cwd", "")) == norm_cwd]
+            if narrowed:
+                title_matches = narrowed
+        if len(title_matches) == 1:
+            row = title_matches[0]
+            return {
+                "ghosttyWindowID": row["ghosttyWindowID"],
+                "ghosttyTabID": row["ghosttyTabID"],
+                "ghosttyTerminalID": row["ghosttyTerminalID"],
+            }
+    if norm_cwd:
+        cwd_matches = [r for r in live if _normalize_dir(r.get("cwd", "")) == norm_cwd]
+        if len(cwd_matches) == 1:
+            row = cwd_matches[0]
+            return {
+                "ghosttyWindowID": row["ghosttyWindowID"],
+                "ghosttyTabID": row["ghosttyTabID"],
+                "ghosttyTerminalID": row["ghosttyTerminalID"],
+            }
+    return {}
+
+
+def detect_host(agent: str, payload: dict, ancestors: list):
+    """Determine the user-facing host macOS app & bundle ID for this agent session."""
+    comms = [c for _, _, c in ancestors]
+
+    # Pass 1: exact match against known host apps across the entire ancestor chain
+    for comm in comms:
+        for marker, name, default_bid in KNOWN_APPS:
+            if marker in comm:
+                real_bid = read_bundle_id_for_comm(comm) or default_bid
+                return name, real_bid
+
+    # Pass 2: generic .app fallback (excluding Developer CLI tools, Frameworks, Helpers, Renderers)
+    for comm in comms:
+        if "/Contents/Developer/" in comm or ".framework/" in comm:
+            continue
+        m = re.search(r"/([^/]+)\.app/", comm)
+        if m:
+            app_name = m.group(1)
+            if "Helper" not in app_name and "Renderer" not in app_name:
+                return app_name, read_bundle_id_for_comm(comm)
+
+    tp = os.environ.get("TERM_PROGRAM", "").strip().lower()
+    if tp in TERM_PROGRAM_MAP:
+        return TERM_PROGRAM_MAP[tp]
+
+    if os.environ.get("GHOSTTY_RESOURCES_DIR") or os.environ.get("GHOSTTY_BIN_DIR"):
+        return "Ghostty", "com.mitchellh.ghostty"
+
+    # Daemonized desktop/CLI fallbacks
+    transcript = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+    if agent == "codex":
+        return "Codex", "com.openai.codex"
+    if agent == "claude":
+        return "Claude", "com.anthropic.claudefordesktop"
+    if agent in ("antigravity", "agy"):
+        if "antigravity-cli" in transcript:
+            return "Ghostty", "com.mitchellh.ghostty"
+        return "Antigravity", None
+    return agent.title(), None
+
+
+def extract_cwd(payload: dict) -> str:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return cwd.strip()
+    ws = payload.get("workspacePaths")
+    if isinstance(ws, list) and ws and isinstance(ws[0], str) and ws[0].strip():
+        return ws[0].strip()
+    return os.getcwd()
+
+
+def project_name_from_cwd(cwd: str) -> str:
+    if not cwd:
+        return ""
+    p = Path(cwd).expanduser()
+    home = Path.home()
+    try:
+        if p.resolve() == home.resolve():
+            return ""
+    except Exception:
+        if str(p) == str(home):
+            return ""
+    name = p.name.strip()
+    return name[:40] if name and name != "/" else ""
+
+
+def strip_braille_prefix(text: str) -> str:
+    i = 0
+    stripped = False
+    while i < len(text):
+        cp = ord(text[i])
+        if 0x2800 <= cp <= 0x28FF:
+            stripped = True
+            i += 1
+        elif stripped and text[i] in (" ", "\t", "\u00a0"):
+            i += 1
+        else:
+            break
+    return text[i:] if stripped else text
+
+
+def extract_window_title(payload: dict) -> str:
+    for key in ("windowTitle", "window_title", "conversationTitle", "thread_title", "sessionTitle", "title"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return strip_braille_prefix(val.strip())[:80]
+    for env_key in ("GHOSTTY_TAB_TITLE", "WINDOW_TITLE"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return strip_braille_prefix(val)[:80]
+    return ""
+
+
+def lookup_session_title(
+    agent: str,
+    session_id: str,
+    agy_db_path: Path | None = None,
+    codex_db_path: Path | None = None,
+) -> str:
+    """Fast read-only SQLite lookup for the exact Antigravity conversation title or Codex thread name."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return ""
+    norm = (agent or "").strip().lower()
+    try:
+        if norm in ("antigravity", "agy"):
+            dbp = agy_db_path or (Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db")
+            if dbp.is_file():
+                con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.1)
+                try:
+                    row = con.execute(
+                        "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        return strip_braille_prefix(row[0].strip())[:90]
+                finally:
+                    con.close()
+        elif norm in ("codex", "chatgpt"):
+            dbp = codex_db_path or (Path.home() / ".codex" / "state_5.sqlite")
+            if dbp.is_file():
+                con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.1)
+                try:
+                    row = con.execute(
+                        "SELECT name FROM threads WHERE id = ? LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        name = row[0].strip()
+                        if name.lower() != "guardian review":
+                            return strip_braille_prefix(name)[:90]
+                finally:
+                    con.close()
+    except Exception:
+        pass
+    return ""
+
+
+def is_internal_codex_background_turn(
+    agent: str,
+    session_id: str,
+    cwd: str,
+    host_app: str,
+    codex_db_path: Path | None = None,
+    payload: dict | None = None,
+) -> bool:
+    """Return True for non-user-initiated or background Codex runs:
+      - `codex exec` batch runs (`source == "exec"`, `originator == "codex_exec"`, or `turn_trigger == "exec"`)
+      - Subagent / guardian threads (`source` JSON `{"subagent":...}`, `thread_source != "user"`, or `attached_thread_parent_id` set)
+      - Ephemeral ChatGPT.app / Codex internal helpers running at `cwd == "/"`
+    """
+    norm_agent = (agent or "").strip().lower()
+    if norm_agent not in ("codex", "chatgpt"):
+        return False
+
+    if isinstance(payload, dict):
+        p_src = str(payload.get("source") or "").strip().lower()
+        if p_src == "exec" or p_src.startswith('{"subagent'):
+            return True
+        if str(payload.get("turn_trigger") or payload.get("turnTrigger") or "").strip().lower() == "exec":
+            return True
+        tpath_str = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+        if tpath_str:
+            tp = Path(tpath_str).expanduser()
+            if tp.is_file():
+                try:
+                    with tp.open("rb") as f:
+                        head = f.read(4096).decode("utf-8", errors="ignore")
+                    if '"turn_trigger":"exec"' in head or '"turn_trigger": "exec"' in head or '"source":"exec"' in head:
+                        return True
+                    if '"subagent":' in head and '"session_meta"' in head:
+                        return True
+                except Exception:
+                    pass
+
+    sid = (session_id or "").strip()
+    clean_cwd = (cwd or "").strip()
+    is_root_cwd = (clean_cwd == "/")
+    is_desktop_host = (host_app or "").strip().lower() in ("chatgpt", "codex")
+
+    dbp = codex_db_path or (Path.home() / ".codex" / "state_5.sqlite")
+    if sid and dbp.is_file():
+        try:
+            con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.1)
+            try:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(threads)").fetchall()}
+                sel_cols = [c for c in ("source", "thread_source", "originator", "name", "archived", "attached_thread_parent_id") if c in cols]
+                row = con.execute(
+                    f"SELECT {', '.join(sel_cols)} FROM threads WHERE id = ? LIMIT 1",
+                    (sid,),
+                ).fetchone() if sel_cols else None
+            finally:
+                con.close()
+            if row is not None:
+                rmap = dict(zip(sel_cols, row))
+                raw_source = (rmap.get("source") or "").strip().lower() if isinstance(rmap.get("source"), str) else ""
+                thread_source = (rmap.get("thread_source") or "user").strip().lower() if isinstance(rmap.get("thread_source"), str) else "user"
+                originator = (rmap.get("originator") or "").strip().lower() if isinstance(rmap.get("originator"), str) else ""
+                name = (rmap.get("name") or "").strip().lower() if isinstance(rmap.get("name"), str) else ""
+                archived = int(rmap.get("archived") or 0)
+                parent_id = (rmap.get("attached_thread_parent_id") or "").strip() if isinstance(rmap.get("attached_thread_parent_id"), str) else ""
+                # Only interactive user threads (`cli` or `vscode`, not `exec` or JSON subagents) may create pills.
+                if raw_source and raw_source not in ("cli", "vscode"):
+                    return True
+                if originator in ("codex_exec", "codex-exec"):
+                    return True
+                if thread_source != "user" or name == "guardian review" or archived != 0 or parent_id:
+                    return True
+                return False
+            # Session ID not present in `threads` at all: ephemeral desktop helper running at `/`
+            if is_root_cwd and is_desktop_host:
+                return True
+        except Exception:
+            pass
+
+    if is_root_cwd and is_desktop_host:
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Fast (<100ms), safe tail-read + bounded deep-scan transcript extraction
+# ---------------------------------------------------------------------------
+
+
+def parse_timestamp_ms(value) -> int | None:
+    """Parse an ISO-8601 string or Unix s/ms number into epoch milliseconds (Python 3.9+ safe)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        if v <= 0:
+            return None
+        return int(round(v * 1000)) if v < 1e11 else int(round(v))
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        num = int(s)
+        return num * 1000 if num < 10**11 else num
+    # Normalize trailing Z and clamp >6 fractional digits (nanoseconds) for Python 3.9 `fromisoformat`.
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    s = _ISO_FRAC_RE.sub(r"\1", s)
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(round(dt.timestamp() * 1000))
+    except Exception:
+        return None
+
+
+def clean_prose(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def clean_user_prompt(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    m = _USER_REQUEST_RE.search(text)
+    if m:
+        text = m.group(1)
+    text = _STRIP_TAG_BLOCKS_RE.sub("", text)
+    cleaned = clean_prose(text)
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    for prefix in _BOILERPLATE_PREFIXES:
+        if lower.startswith(prefix):
+            return ""
+    return cleaned
+
+
+def truncate_text(text: str, limit: int) -> str:
+    cleaned = clean_prose(text)
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def format_prior_context(prompts: list, max_chars: int = MAX_PRIOR_CONTEXT_CHARS) -> str:
+    """Keep the last 1–2 distinct user prompts, giving the latest prompt full priority."""
+    deduped = []
+    for p in prompts:
+        c = clean_prose(p)
+        if not c:
+            continue
+        if not deduped or deduped[-1] != c:
+            deduped.append(c)
+    if not deduped:
+        return ""
+    if len(deduped) == 1:
+        return truncate_text(deduped[-1], max_chars)
+    prev_p, last_p = deduped[-2], deduped[-1]
+    sep = "\n---\n"
+    if len(prev_p) + len(sep) + len(last_p) <= max_chars:
+        return prev_p + sep + last_p
+    last_budget = min(len(last_p), int(max_chars * 0.68))
+    prev_budget = max_chars - len(sep) - last_budget
+    if prev_budget < 40:
+        return truncate_text(last_p, max_chars)
+    return truncate_text(prev_p, prev_budget) + sep + truncate_text(last_p, last_budget)
+
+
+def read_tail_lines(path: Path, max_bytes: int = TAIL_READ_BYTES) -> list:
+    """Safely read at most the last `max_bytes` of a `.jsonl` file and return complete lines."""
+    lines, _ = _read_tail_with_size(path, max_bytes=max_bytes)
+    return lines
+
+
+def _read_tail_with_size(path: Path, max_bytes: int):
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            truncated = size > max_bytes
+            start = max(0, size - max_bytes)
+            f.seek(start)
+            chunk = f.read(max_bytes)
+    except Exception:
+        return [], 0
+    if truncated:
+        nl = chunk.find(b"\n")
+        if nl >= 0:
+            chunk = chunk[nl + 1 :]
+    return chunk.decode("utf-8", errors="replace").splitlines(), size
+
+
+def _extract_claude_blocks(content, allow_user: bool) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict):
+            btype = str(block.get("type") or "").lower()
+            if allow_user and btype in ("text", "input_text"):
+                txt = block.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt)
+            elif not allow_user and btype in ("text", "output_text"):
+                txt = block.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt)
+    return "\n\n".join(parts)
+
+
+def _extract_claude_from_lines(lines: list, user_only: bool = False):
+    user_prompts = []
+    user_ts_ms = None
+    last_prompt_fallback = ""
+    last_answer = ""
+    last_answer_ts_ms = None
+
+    for ln in lines:
+        if not ln.strip():
+            continue
+        if user_only and ('"user"' not in ln and '"last-prompt"' not in ln):
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        rec_type = str(obj.get("type") or "").lower()
+        ts_ms = parse_timestamp_ms(obj.get("timestamp") or obj.get("created_at"))
+        if rec_type == "last-prompt":
+            lp = obj.get("lastPrompt")
+            if isinstance(lp, str) and lp.strip():
+                cleaned = clean_user_prompt(lp)
+                if cleaned:
+                    last_prompt_fallback = cleaned
+            continue
+        if obj.get("isMeta") is True:
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or rec_type).lower()
+        content = msg.get("content")
+        if rec_type == "user" or role == "user":
+            raw = _extract_claude_blocks(content, allow_user=True)
+            cleaned = clean_user_prompt(raw)
+            if cleaned:
+                user_prompts.append(cleaned)
+                if ts_ms is not None:
+                    user_ts_ms = ts_ms
+        elif not user_only and (rec_type == "assistant" or role == "assistant"):
+            raw = _extract_claude_blocks(content, allow_user=False)
+            cleaned = clean_prose(raw)
+            if cleaned:
+                last_answer = cleaned
+                if ts_ms is not None:
+                    last_answer_ts_ms = ts_ms
+
+    return user_prompts, user_ts_ms, last_prompt_fallback, last_answer, last_answer_ts_ms
+
+
+def parse_claude_transcript_detailed(path: Path, max_bytes: int = TAIL_READ_BYTES, deep_scan: bool = True):
+    """Extract `(priorContext, lastAnswer, priorContextTsMS, lastAnswerTsMS)` from Claude Code `.jsonl`."""
+    lines, size = _read_tail_with_size(path, max_bytes=max_bytes)
+    user_prompts, user_ts_ms, last_prompt_fallback, last_answer, last_answer_ts_ms = _extract_claude_from_lines(lines)
+
+    # If no real user prompt (only tool_result noise) fell inside the 128 KB tail, expand up to 4 MB.
+    if deep_scan and not user_prompts and size > max_bytes:
+        for step_bytes in DEEP_SCAN_STEPS:
+            if step_bytes <= max_bytes:
+                continue
+            deep_lines, _ = _read_tail_with_size(path, max_bytes=step_bytes)
+            u_prompts, u_ts, lp_fb, _, _ = _extract_claude_from_lines(deep_lines, user_only=True)
+            if u_prompts:
+                user_prompts, user_ts_ms = u_prompts, u_ts
+                break
+            if lp_fb and not last_prompt_fallback:
+                last_prompt_fallback = lp_fb
+            if size <= step_bytes:
+                break
+
+    if not user_prompts and last_prompt_fallback:
+        user_prompts.append(last_prompt_fallback)
+
+    return (
+        format_prior_context(user_prompts),
+        truncate_text(last_answer, MAX_LAST_ANSWER_CHARS),
+        user_ts_ms,
+        last_answer_ts_ms,
+    )
+
+
+def parse_claude_transcript(path: Path, max_bytes: int = TAIL_READ_BYTES):
+    prior, answer, _, _ = parse_claude_transcript_detailed(path, max_bytes=max_bytes, deep_scan=False)
+    return prior, answer
+
+
+def _extract_codex_from_lines(lines: list, user_only: bool = False):
+    user_prompts = []
+    user_ts_ms = None
+    last_answer = ""
+    last_answer_ts_ms = None
+
+    for ln in lines:
+        if not ln.strip():
+            continue
+        if user_only and ('"user"' not in ln and '"user_message"' not in ln):
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        rec_type = str(obj.get("type") or "").lower()
+        ts_ms = parse_timestamp_ms(obj.get("timestamp") or obj.get("created_at"))
+        pl = obj.get("payload")
+        if not isinstance(pl, dict):
+            role = str(obj.get("role") or "").lower()
+            if role == "user":
+                cleaned = clean_user_prompt(_extract_claude_blocks(obj.get("content"), allow_user=True))
+                if cleaned:
+                    user_prompts.append(cleaned)
+                    if ts_ms is not None:
+                        user_ts_ms = ts_ms
+            elif not user_only and role == "assistant":
+                cleaned = clean_prose(_extract_claude_blocks(obj.get("content"), allow_user=False))
+                if cleaned:
+                    last_answer = cleaned
+                    if ts_ms is not None:
+                        last_answer_ts_ms = ts_ms
+            continue
+
+        ptype = str(pl.get("type") or "").lower()
+        pl_ts = parse_timestamp_ms(pl.get("completed_at") or pl.get("timestamp")) or ts_ms
+        if rec_type == "event_msg":
+            if ptype == "user_message":
+                msg = pl.get("message")
+                if isinstance(msg, str):
+                    cleaned = clean_user_prompt(msg)
+                    if cleaned:
+                        user_prompts.append(cleaned)
+                        if pl_ts is not None:
+                            user_ts_ms = pl_ts
+            elif not user_only and ptype == "task_complete":
+                lam = pl.get("last_agent_message")
+                if isinstance(lam, str) and lam.strip():
+                    last_answer = clean_prose(lam)
+                    if pl_ts is not None:
+                        last_answer_ts_ms = pl_ts
+            elif not user_only and ptype == "agent_message":
+                msg = pl.get("message")
+                if isinstance(msg, str) and msg.strip():
+                    last_answer = clean_prose(msg)
+                    if pl_ts is not None:
+                        last_answer_ts_ms = pl_ts
+        elif rec_type == "response_item" and ptype == "message":
+            role = str(pl.get("role") or "").lower()
+            content = pl.get("content")
+            if role == "user":
+                raw = _extract_claude_blocks(content, allow_user=True)
+                cleaned = clean_user_prompt(raw)
+                if cleaned:
+                    user_prompts.append(cleaned)
+                    if pl_ts is not None:
+                        user_ts_ms = pl_ts
+            elif not user_only and role == "assistant":
+                raw = _extract_claude_blocks(content, allow_user=False)
+                cleaned = clean_prose(raw)
+                if cleaned:
+                    last_answer = cleaned
+                    if pl_ts is not None:
+                        last_answer_ts_ms = pl_ts
+
+    return user_prompts, user_ts_ms, last_answer, last_answer_ts_ms
+
+
+def parse_codex_transcript_detailed(path: Path, max_bytes: int = TAIL_READ_BYTES, deep_scan: bool = True):
+    """Extract `(priorContext, lastAnswer, priorContextTsMS, lastAnswerTsMS)` from Codex rollout `.jsonl`."""
+    lines, size = _read_tail_with_size(path, max_bytes=max_bytes)
+    user_prompts, user_ts_ms, last_answer, last_answer_ts_ms = _extract_codex_from_lines(lines)
+
+    if deep_scan and not user_prompts and size > max_bytes:
+        for step_bytes in DEEP_SCAN_STEPS:
+            if step_bytes <= max_bytes:
+                continue
+            deep_lines, _ = _read_tail_with_size(path, max_bytes=step_bytes)
+            u_prompts, u_ts, _, _ = _extract_codex_from_lines(deep_lines, user_only=True)
+            if u_prompts:
+                user_prompts, user_ts_ms = u_prompts, u_ts
+                break
+            if size <= step_bytes:
+                break
+
+    return (
+        format_prior_context(user_prompts),
+        truncate_text(last_answer, MAX_LAST_ANSWER_CHARS),
+        user_ts_ms,
+        last_answer_ts_ms,
+    )
+
+
+def parse_codex_transcript(path: Path, max_bytes: int = TAIL_READ_BYTES):
+    prior, answer, _, _ = parse_codex_transcript_detailed(path, max_bytes=max_bytes, deep_scan=False)
+    return prior, answer
+
+
+def _extract_antigravity_from_lines(lines: list, user_only: bool = False):
+    user_prompts = []
+    user_ts_ms = None
+    last_answer = ""
+    last_answer_ts_ms = None
+
+    for ln in lines:
+        if not ln.strip():
+            continue
+        if user_only and ("USER_INPUT" not in ln and '"user"' not in ln):
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        step_type = str(obj.get("type") or "").upper()
+        role = str(obj.get("role") or "").lower()
+        source = str(obj.get("source") or "").upper()
+        ts_ms = parse_timestamp_ms(obj.get("created_at") or obj.get("timestamp"))
+
+        if step_type == "USER_INPUT" or role == "user":
+            raw = obj.get("content")
+            if not isinstance(raw, str):
+                raw = _extract_claude_blocks(raw, allow_user=True)
+            cleaned = clean_user_prompt(raw)
+            if cleaned:
+                user_prompts.append(cleaned)
+                if ts_ms is not None:
+                    user_ts_ms = ts_ms
+        elif not user_only and (
+            step_type in ("PLANNER_RESPONSE", "NOTIFY_USER", "ASSISTANT_MESSAGE")
+            or role == "assistant"
+            or source == "MODEL"
+        ):
+            raw = obj.get("content")
+            if not isinstance(raw, str) or not raw.strip():
+                raw = obj.get("response") or obj.get("message")
+            if isinstance(raw, list):
+                raw = _extract_claude_blocks(raw, allow_user=False)
+            if isinstance(raw, str):
+                cleaned = clean_prose(raw)
+                if cleaned:
+                    last_answer = cleaned
+                    if ts_ms is not None:
+                        last_answer_ts_ms = ts_ms
+
+    return user_prompts, user_ts_ms, last_answer, last_answer_ts_ms
+
+
+def parse_antigravity_transcript_detailed(path: Path, max_bytes: int = TAIL_READ_BYTES, deep_scan: bool = True):
+    """Extract `(priorContext, lastAnswer, priorContextTsMS, lastAnswerTsMS)` from Antigravity `transcript.jsonl`."""
+    lines, size = _read_tail_with_size(path, max_bytes=max_bytes)
+    user_prompts, user_ts_ms, last_answer, last_answer_ts_ms = _extract_antigravity_from_lines(lines)
+
+    if deep_scan and not user_prompts and size > max_bytes:
+        for step_bytes in DEEP_SCAN_STEPS:
+            if step_bytes <= max_bytes:
+                continue
+            deep_lines, _ = _read_tail_with_size(path, max_bytes=step_bytes)
+            u_prompts, u_ts, _, _ = _extract_antigravity_from_lines(deep_lines, user_only=True)
+            if u_prompts:
+                user_prompts, user_ts_ms = u_prompts, u_ts
+                break
+            if size <= step_bytes:
+                break
+
+    return (
+        format_prior_context(user_prompts),
+        truncate_text(last_answer, MAX_LAST_ANSWER_CHARS),
+        user_ts_ms,
+        last_answer_ts_ms,
+    )
+
+
+def parse_antigravity_transcript(path: Path, max_bytes: int = TAIL_READ_BYTES):
+    prior, answer, _, _ = parse_antigravity_transcript_detailed(path, max_bytes=max_bytes, deep_scan=False)
+    return prior, answer
+
+
+def _newest_file(paths) -> Path | None:
+    best = None
+    best_mtime = -1.0
+    for p in paths:
+        try:
+            if p.is_file():
+                mt = p.stat().st_mtime
+                if mt > best_mtime:
+                    best_mtime = mt
+                    best = p
+        except OSError:
+            continue
+    return best
+
+
+def _codex_session_meta_matches(path: Path, session_id: str, cwd: str) -> bool:
+    try:
+        with path.open("rb") as f:
+            head = f.read(4096).decode("utf-8", errors="replace")
+        for ln in head.splitlines()[:5]:
+            obj = json.loads(ln)
+            if isinstance(obj, dict) and obj.get("type") == "session_meta":
+                pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                if session_id and str(pl.get("id") or "") == session_id:
+                    return True
+                if cwd and str(pl.get("cwd") or "").rstrip("/") == cwd.rstrip("/"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_transcript_path(
+    agent: str,
+    payload: dict,
+    session_id: str,
+    cwd: str,
+    claude_projects_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+    agy_brain_dir: Path | None = None,
+) -> Path | None:
+    """Fast, bounded resolution of the agent's transcript `.jsonl` path."""
+    explicit = payload.get("transcript_path") or payload.get("transcriptPath")
+    if isinstance(explicit, str) and explicit.strip():
+        p = Path(explicit.strip()).expanduser()
+        if p.is_file():
+            return p
+
+    norm_agent = agent.lower().strip()
+    if norm_agent == "claude":
+        root = claude_projects_dir or (Path.home() / ".claude" / "projects")
+        if not root.is_dir():
+            return None
+        if session_id:
+            matches = list(root.glob(f"*/{session_id}.jsonl"))
+            found = _newest_file(matches)
+            if found:
+                return found
+        if cwd:
+            encoded = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+            proj_dir = root / encoded
+            if proj_dir.is_dir():
+                found = _newest_file(proj_dir.glob("*.jsonl"))
+                if found:
+                    return found
+        return None
+
+    if norm_agent == "codex":
+        root = codex_sessions_dir or (Path.home() / ".codex" / "sessions")
+        if not root.is_dir():
+            return None
+        if session_id:
+            matches = list(root.glob(f"*/*/*/*{session_id}*.jsonl"))
+            if not matches:
+                matches = list(root.glob(f"*{session_id}*.jsonl"))
+            found = _newest_file(matches)
+            if found:
+                return found
+        candidates = []
+        try:
+            years = sorted([d for d in root.iterdir() if d.is_dir()], reverse=True)[:2]
+            for yr in years:
+                months = sorted([d for d in yr.iterdir() if d.is_dir()], reverse=True)[:2]
+                for mo in months:
+                    days = sorted([d for d in mo.iterdir() if d.is_dir()], reverse=True)[:3]
+                    for dy in days:
+                        candidates.extend(dy.glob("*.jsonl"))
+            if not candidates:
+                candidates = list(root.glob("*.jsonl"))
+        except OSError:
+            return None
+        dated = []
+        for c in candidates:
+            try:
+                dated.append((c.stat().st_mtime, c))
+            except OSError:
+                continue
+        dated.sort(key=lambda pair: pair[0], reverse=True)
+        top = [p for _, p in dated[:12]]
+        if cwd or session_id:
+            for cand in top:
+                if _codex_session_meta_matches(cand, session_id, cwd):
+                    return cand
+        return top[0] if top else None
+
+    if norm_agent in ("antigravity", "agy"):
+        conv_id = (
+            str(payload.get("conversationId") or "").strip()
+            or session_id
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        )
+        if not conv_id:
+            return None
+        root = agy_brain_dir or (Path.home() / ".gemini" / "antigravity-cli" / "brain")
+        logs_dir = root / conv_id / ".system_generated" / "logs"
+        for name in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = logs_dir / name
+            if cand.is_file():
+                return cand
+        return None
+
+    return None
+
+
+def extract_transcript_context(
+    agent: str,
+    payload: dict,
+    session_id: str,
+    cwd: str,
+    claude_projects_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+    agy_brain_dir: Path | None = None,
+    max_bytes: int = TAIL_READ_BYTES,
+) -> dict:
+    """Resolve and extract `(priorContext, lastAnswer, priorContextTsMS, lastAnswerTsMS, transcriptPath)`."""
+    prior_context = ""
+    last_answer = ""
+    prior_ts_ms = None
+    answer_ts_ms = None
+    transcript_path = ""
+
+    resolved = resolve_transcript_path(
+        agent=agent,
+        payload=payload,
+        session_id=session_id,
+        cwd=cwd,
+        claude_projects_dir=claude_projects_dir,
+        codex_sessions_dir=codex_sessions_dir,
+        agy_brain_dir=agy_brain_dir,
+    )
+    if resolved is not None:
+        transcript_path = str(resolved)
+        norm_agent = agent.lower().strip()
+        if norm_agent == "claude":
+            prior_context, last_answer, prior_ts_ms, answer_ts_ms = parse_claude_transcript_detailed(
+                resolved, max_bytes=max_bytes, deep_scan=True
+            )
+        elif norm_agent == "codex":
+            prior_context, last_answer, prior_ts_ms, answer_ts_ms = parse_codex_transcript_detailed(
+                resolved, max_bytes=max_bytes, deep_scan=True
+            )
+        elif norm_agent in ("antigravity", "agy"):
+            prior_context, last_answer, prior_ts_ms, answer_ts_ms = parse_antigravity_transcript_detailed(
+                resolved, max_bytes=max_bytes, deep_scan=True
+            )
+
+    # Payload fallbacks if the hook payload itself already carries the prompt/answer
+    if not prior_context:
+        for k in ("lastUserInput", "priorContext", "prior_context", "prompt", "lastPrompt", "user_prompt"):
+            val = payload.get(k)
+            if isinstance(val, str) and val.strip():
+                prior_context = truncate_text(clean_user_prompt(val), MAX_PRIOR_CONTEXT_CHARS)
+                if prior_context:
+                    break
+    if not last_answer:
+        for k in ("lastAnswer", "last_answer", "last_assistant_message", "lastAgentMessage", "last-assistant-message"):
+            val = payload.get(k)
+            if isinstance(val, str) and val.strip():
+                last_answer = truncate_text(val, MAX_LAST_ANSWER_CHARS)
+                if last_answer:
+                    break
+
+    result = {}
+    if prior_context:
+        result["priorContext"] = prior_context
+    if last_answer:
+        result["lastAnswer"] = last_answer
+    if prior_ts_ms is not None:
+        result["priorContextTsMS"] = prior_ts_ms
+    if answer_ts_ms is not None:
+        result["lastAnswerTsMS"] = answer_ts_ms
+    if transcript_path:
+        result["transcriptPath"] = transcript_path
+        try:
+            st = os.stat(transcript_path)
+            result["transcriptSize"] = int(st.st_size)
+            result["transcriptMtimeMS"] = int(st.st_mtime * 1000)
+        except Exception:
+            pass
+    return result
+
+
+def _busy_state_path(agent: str, session_id: str, tty: str, agent_pid: int) -> Path:
+    base = Path(os.environ.get("ACTIVITY_TRACKER_BUSY_STATE_DIR", str(BUSY_STATE_DIR)))
+    disc = session_id.strip() or tty.strip() or str(agent_pid)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{agent}_{disc}")[:96]
+    return base / f"{safe}.busy"
+
+
+def _is_already_busy(state_path: Path, now_s: float) -> bool:
+    try:
+        st = state_path.stat()
+        return (now_s - st.st_mtime) < BUSY_DEDUP_SECONDS
+    except OSError:
+        return False
+
+
+def _mark_busy_state(state_path: Path) -> None:
+    try:
+        state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state_path.write_text(str(int(time.time() * 1000)), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _clear_busy_state(state_path: Path) -> None:
+    try:
+        state_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+_WAITING_TOOL_NAMES = frozenset({
+    "ask_question",
+    "askuserquestion",
+    "request_user_input",
+})
+_WAITING_NOTIFICATION_TYPES = frozenset({
+    "",
+    "permission_prompt",
+    "elicitation_dialog",
+    "idle_prompt",
+})
+
+
+def _extract_tool_name(payload: dict) -> str:
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+        return tc["name"].strip().lower()
+    tn = payload.get("tool_name")
+    if isinstance(tn, str):
+        return tn.strip().lower()
+    return ""
+
+
+def extract_waiting_prompt(payload: dict) -> str:
+    """Extract a readable summary of the question or permission prompt blocking the agent."""
+    args = None
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+        args = tc["args"]
+    elif isinstance(payload.get("tool_input"), dict):
+        args = payload["tool_input"]
+
+    if isinstance(args, dict):
+        questions = args.get("questions")
+        if isinstance(questions, list) and questions:
+            qs = []
+            for item in questions:
+                if isinstance(item, dict):
+                    q = item.get("question")
+                    if isinstance(q, str) and q.strip():
+                        qs.append(q.strip())
+                elif isinstance(item, str) and item.strip():
+                    qs.append(item.strip())
+            if qs:
+                return truncate_text("\n".join(qs), MAX_LAST_ANSWER_CHARS)
+        for key in ("question", "prompt", "message", "command", "CommandLine", "description"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                tname = _extract_tool_name(payload)
+                prefix = f"Approval needed ({tname}): " if tname and key in ("command", "CommandLine") else ""
+                return truncate_text(prefix + val.strip(), MAX_LAST_ANSWER_CHARS)
+
+    for key in ("message", "title", "prompt"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return truncate_text(val.strip(), MAX_LAST_ANSWER_CHARS)
+    return ""
+
+
+def _resolve_phase_and_reason(explicit_phase: str, payload: dict) -> tuple[str, str, bool]:
+    """Return `(phase, reason, should_skip)` for Stop / Waiting / Working hook events."""
+    ev_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip().lower()
+    tool_name = _extract_tool_name(payload)
+    ntype = str(payload.get("notification_type") or "").strip().lower()
+
+    phase = explicit_phase
+    if not phase:
+        if ev_name in ("permissionrequest", "elicitation"):
+            phase = "waiting"
+        elif ev_name == "notification":
+            if ntype not in _WAITING_NOTIFICATION_TYPES:
+                return ("waiting", "notification", True)
+            phase = "waiting"
+        elif ev_name == "pretooluse":
+            phase = "waiting" if tool_name in _WAITING_TOOL_NAMES else "working"
+        elif ev_name in ("preinvocation", "userpromptsubmit", "posttooluse"):
+            phase = "working"
+        else:
+            phase = "stop"
+    elif phase == "waiting" and ev_name == "notification" and ntype not in _WAITING_NOTIFICATION_TYPES:
+        return ("waiting", "notification", True)
+
+    if phase == "waiting":
+        if tool_name in _WAITING_TOOL_NAMES:
+            reason = "ask_question"
+        elif ev_name == "permissionrequest" or ntype == "permission_prompt":
+            reason = "permission"
+        elif ev_name == "elicitation" or ntype == "elicitation_dialog":
+            reason = "ask_question"
+        else:
+            reason = str(payload.get("reason") or "waiting")
+    elif phase == "working":
+        reason = "working"
+    else:
+        reason = str(payload.get("terminationReason") or payload.get("reason") or "stop")
+    return (phase, reason, False)
+
+
+def main():
+    agent = "agent"
+    phase = ""
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--agent" and i + 1 < len(args):
+            agent = args[i + 1].strip().lower()
+            i += 2
+            continue
+        if a == "--phase" and i + 1 < len(args):
+            phase = args[i + 1].strip().lower()
+            i += 2
+            continue
+        if not a.startswith("-") and agent == "agent":
+            agent = a.strip().lower()
+        i += 1
+
+    payload = {}
+    try:
+        if not sys.stdin.isatty():
+            raw = sys.stdin.read()
+            if raw and raw.strip():
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    payload = parsed
+    except Exception:
+        payload = {}
+
+    ev_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip().lower()
+    phase, reason, should_skip = _resolve_phase_and_reason(phase, payload)
+
+    try:
+        if should_skip:
+            return
+        if os.environ.get("CAPTAIN_MANAGED") or os.environ.get("DYAD_SKIP_HOOK"):
+            return
+        ancestors = walk_ancestors()
+        # Exclude Infinite.app background jobs.
+        if any("/Applications/Infinite.app/" in c for _, _, c in ancestors):
+            return
+        if os.environ.get("ACTIVITY_TRACKER_IGNORE_NESTED_CHECK") != "1":
+            ancestor_cmds = read_ancestor_args(ancestors)
+            if is_nested_agent_subprocess(ancestor_cmds):
+                return
+
+        cwd = extract_cwd(payload)
+        project = project_name_from_cwd(cwd)
+        session_id = str(
+            payload.get("session_id")
+            or payload.get("conversationId")
+            or payload.get("turn_id")
+            or ""
+        )[:64]
+        if is_antigravity_subagent(agent, session_id, payload=payload):
+            return
+        if is_claude_background_turn(agent, payload=payload):
+            return
+
+        tty = detect_tty(ancestors)
+        agent_pid = resolve_agent_pid(ancestors)
+        state_path = _busy_state_path(agent, session_id, tty, agent_pid)
+
+        # Ultra-fast path for turn-start / PreInvocation / UserPromptSubmit / PostToolUse ("working") signals:
+        # Dedup per session so repeated PreInvocation calls inside one turn emit at most ONE event,
+        # never run AppleScript probes or parse transcripts, and clear any stale waiting pill instantly.
+        if phase == "working":
+            now_s = time.time()
+            if _is_already_busy(state_path, now_s):
+                return
+            host_app, host_bundle = detect_host(agent, payload, ancestors)
+            if is_internal_codex_background_turn(agent, session_id, cwd, host_app, payload=payload):
+                return
+            _mark_busy_state(state_path)
+            now_ms = int(now_s * 1000)
+            event = {
+                "agent": agent,
+                "phase": "working",
+                "hostApp": host_app,
+                "hostBundleID": host_bundle or "",
+                "cwd": cwd,
+                "project": project,
+                "sessionID": session_id,
+                "reason": "working",
+                "tsMS": now_ms,
+            }
+            if tty:
+                event["tty"] = tty
+            if agent_pid > 1:
+                event["pid"] = agent_pid
+            events_dir = Path(os.environ.get("DYAD_AGENT_EVENTS_DIR", str(EVENTS_DIR)))
+            events_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = events_dir / f".tmp.{now_ms}.{os.getpid()}.json"
+            final_path = events_dir / f"{now_ms}-{os.getpid()}.json"
+            tmp_path.write_text(json.dumps(event, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, final_path)
+            return
+
+        # Normal Stop OR Waiting-on-question hook path: clear busy marker so the next working signal clears the pill.
+        _clear_busy_state(state_path)
+
+        # Skip user-canceled or still-busy-in-background stops, or re-entrant stop hooks.
+        if phase == "stop":
+            if reason == "USER_CANCELED":
+                return
+            if payload.get("fullyIdle") is False:
+                return
+            if payload.get("stop_hook_active") is True:
+                return
+
+        host_app, host_bundle = detect_host(agent, payload, ancestors)
+        if is_internal_codex_background_turn(agent, session_id, cwd, host_app, payload=payload):
+            return
+        window_title = extract_window_title(payload) or lookup_session_title(agent, session_id)
+        tmux_pane = os.environ.get("TMUX_PANE", "").strip()
+        tmux_socket = os.environ.get("TMUX", "").strip()
+
+        if host_app == "Ghostty":
+            if tty:
+                ghostty_ids = probe_ghostty_surface(tty, cwd=cwd)
+            else:
+                ghostty_ids = probe_ghostty_surface_without_tty(cwd=cwd, window_title=window_title)
+        else:
+            ghostty_ids = {}
+
+        ctx_fields = extract_transcript_context(
+            agent=agent,
+            payload=payload,
+            session_id=session_id,
+            cwd=cwd,
+        )
+        if phase == "waiting":
+            waiting_prompt = extract_waiting_prompt(payload)
+            if waiting_prompt:
+                ctx_fields["lastAnswer"] = waiting_prompt
+
+        now_ms = int(time.time() * 1000)
+        event = {
+            "agent": agent,
+            "phase": phase,
+            "hostApp": host_app,
+            "hostBundleID": host_bundle or "",
+            "cwd": cwd,
+            "project": project,
+            "sessionID": session_id,
+            "reason": reason,
+            "tsMS": now_ms,
+        }
+        if tty:
+            event["tty"] = tty
+        if agent_pid > 1:
+            event["pid"] = agent_pid
+        if window_title:
+            event["windowTitle"] = window_title
+        if tmux_pane:
+            event["tmuxPane"] = tmux_pane
+        if tmux_socket:
+            event["tmuxSocket"] = tmux_socket
+        event.update(ghostty_ids)
+        event.update(ctx_fields)
+
+        events_dir = Path(os.environ.get("DYAD_AGENT_EVENTS_DIR", str(EVENTS_DIR)))
+        events_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = events_dir / f".tmp.{now_ms}.{os.getpid()}.json"
+        final_path = events_dir / f"{now_ms}-{os.getpid()}.json"
+        tmp_path.write_text(json.dumps(event, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, final_path)
+    except Exception:
+        pass
+    finally:
+        if agent == "antigravity":
+            if ev_name == "pretooluse":
+                sys.stdout.write('{"decision":"allow"}\n')
+            else:
+                sys.stdout.write("{}\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

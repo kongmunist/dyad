@@ -1,0 +1,58 @@
+{
+  "calendarAllowlist": [
+    "Work",
+    "Personal"
+  ],
+  "globalPortals": [
+    {
+      "slot": 1,
+      "name": "Mail",
+      "url": "https://mail.google.com/mail/u/0/#inbox",
+      "matchSubstring": "mail.google.com/mail/u/0"
+    },
+    {
+      "slot": 2,
+      "name": "GitHub",
+      "url": "https://github.com/",
+      "matchSubstring": "github.com"
+    },
+    {
+      "slot": 3,
+      "name": "Linear",
+      "url": "https://linear.app/",
+      "matchSubstring": "linear.app"
+    },
+    {
+      "slot": 4,
+      "name": "Stripe",
+      "url": "https://dashboard.stripe.com/",
+      "matchSubstring": "dashboard.stripe.com"
+    }
+  ],
+  "knownPortalHosts": [
+    "github.com",
+    "mail.google.com",
+    "linear.app",
+    "dashboard.stripe.com"
+  ],
+  "directPortalHints": {
+    "mail.google.com": ["Mail", "⌘⇧6"],
+    "github.com": ["GitHub", "⌘⇧7"]
+  },
+  "focus": {
+    "creationApps": [],
+    "creationBundleIDs": [],
+    "creationDomains": [],
+    "shipApps": [],
+    "shipDomains": [],
+    "aiApps": [],
+    "brandKeywords": [],
+    "priorityMessageThreads": [],
+    "domainTitleAliases": {},
+    "passiveBookmarkIgnoreURLs": [],
+    "phoneAppNames": {},
+    "engineeringApps": [],
+    "engineeringHosts": [],
+    "writingHosts": []
+  }
+}
