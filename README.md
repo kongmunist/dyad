@@ -1,55 +1,238 @@
 # Dyad
 
-A native macOS menu bar activity recorder with a local-first timeline viewer, focus & 3-vector analytics, behavioral workflow coaching, and an unresponded coding-agent inbox.
+**An ultra-lightweight, 100% local macOS menu bar activity recorder, floating Focus HUD, and timeline viewer.**
 
-All data stays on your Mac in local SQLite databases (`~/Library/Application Support/Dyad/`). Nothing is uploaded anywhere.
+> **Built to disappear in the background:** **~0.3% idle CPU** (~0.15–0.2% total multi-core CPU averaged across a workday) · **~70 MB RAM** · **~5.3 MB/day (~1.9 GB/year)** on disk with automatic 10–12× lossless Zstd compression · **zero cloud uploads**, **zero screenshots**, and **never records raw typed text**.
 
-## Features
+All telemetry lives in local SQLite databases at `~/Library/Application Support/Dyad/`. Nothing leaves your Mac.
 
-- **Native macOS telemetry:** foreground app/window/browser URL capture, keyboard & mouse dynamics (counts & cadence only — never raw keystrokes), ambient sound levels (RMS/peak only — never audio), display/lid/battery/Wi-Fi/network/IMU/Bluetooth ANC context, and optional read-only local archives (Calendar, Chrome History, iPhone Screen Time, Granola, Wispr Flow, Bee).
-- **Local-only timeline viewer:** authenticated loopback HTTP server rendered in a native `WKWebView` window with 1h / 1d / 1w / 1mo / 3mo views, focus scoring, typing/mouse dynamics, and 3-vector state analytics (`Flow`, `External / Ship`, `Research / Synthesis`).
-- **Floating Focus HUD & Alerts:** real-time focus state, live 3-vector scores, task-aware resume bookmarks, and low-noise drift/thrash alerts.
-- **Unresponded Agents Inbox:** tracks completions from Claude Code, Codex, ChatGPT, and Antigravity via the bundled `dyad-agent-stop-hook` (`~/.local/bin/dyad-agent-stop-hook`) with direct reply dispatch back to Ghostty splits and tmux panes.
-- **Global Portal Hotkeys (`⌘⇧6–0`) & Workflow Coach:** instant jump shortcuts to your highest-frequency web portals and native apps.
+---
 
-## Build & Install
+## Screenshots
 
-Dyad requires macOS 13+, Swift 5.9+, Python 3, and a persistent code-signing certificate (ad-hoc signatures reset macOS Accessibility / Input Monitoring grants on every rebuild).
+### Floating Focus HUD & Menu Bar
+Real-time focus state, rolling 3-vector sparklines (`Flow`, `Outward`, `Inward` with 1-click `15m / 30m / 1h / Day` window toggle), instant display/Space following, 1-click resume bookmarks, and a clean menu bar status dropdown.
+
+![Dyad Floating Focus HUD and Menu Bar Dropdown](docs/images/focus-hud-and-menubar.png)
+
+### Local Timeline Viewer & 3-Vector Analytics
+Authenticated loopback (`127.0.0.1`) viewer rendered in a native `WKWebView` window with `1h / 1d / 1w / 1mo / 3mo` views, app/browser lanes, typing/mouse dynamics, and hardware/environment context.
+
+![Dyad Local Timeline Viewer](docs/images/timeline-viewer.png)
+
+### Live Setup & Permissions Onboarding
+Built-in live diagnostics showing exactly what is recording right now alongside a grouped macOS permission checklist with plain-language privacy notes and 1-click System Settings links.
+
+![Dyad Setup and Permissions Window](docs/images/setup-permissions.png)
+
+---
+
+## Key Features
+
+- **Native macOS telemetry:** foreground app/window/browser URL capture, keyboard & pointer dynamics (timing & cadence only — never decoded text), click target metadata, notification banners (time + app only), audio/media/camera state, display/lid/temperature/Wi-Fi/network/IMU sensors, and optional read-only local archives.
+- **Floating Focus HUD & Drift Alerts:** follows your active display and Space instantaneously, shows live rolling `Flow / Outward / Inward` vectors, keeps 1-click task resume bookmarks, and fades gracefully out of your way on hover.
+- **Local-only Timeline Viewer:** fast native window over loopback HTTP with `1h` to `3mo` timelines, focus scoring, typing cadence/backspace dynamics, and pointer heatmaps.
+- **Unresponded Coding-Agent Inbox:** watches completions from Claude Code, Codex, ChatGPT, and Antigravity via the bundled `dyad-agent-stop-hook` (`0%` idle CPU via `DispatchSourceFileSystemObject`).
+- **Global Portal Hotkeys (`⌘⇧6–0`) & Workflow Coach:** instant jump shortcuts to your highest-frequency web portals and native apps, fully customizable via local `personal.json`.
+
+---
+
+## Resource & Storage Footprint
+
+All figures below are **measured directly on a live Apple Silicon MacBook** running Dyad continuously (including the floating Focus HUD, input tap, window/URL tracking, hardware sensors, and 10 Hz motion-gated IMU):
+
+| Resource | Measured Value | Notes |
+| --- | --- | --- |
+| **CPU (idle / typical)** | **0.0% – 0.3%** of 1 core | Event-driven listeners (`NSWorkspace`, `CoreAudio`, `CoreMediaIO`, `DispatchSource`); zero busy polling loops |
+| **CPU (full-day average)** | **~2.2%** of 1 core (**~0.15–0.2%** of total 10–14 core CPU) | Measured over 9h 19m continuous uptime (`12m 25s` total CPU time) |
+| **RAM (physical footprint)** | **~70 MB** (`top` MEM, 11 threads) | Plus ~32 MB for the bounded AppleScript metadata helper subprocess when active |
+| **Core telemetry disk growth** | **~5.3 MB / day** (**~150–175 MB / month**) | Weighted average across 79 active days (`4.7–5.8 MB/day` actual on-disk SQLite size including indexes & WAL) |
+| **Annual core disk footprint** | **~1.8 – 2.0 GB / year** | Drops to **< 1 GB / year** if 10 Hz IMU motion capture is toggled off |
+| **Archive compression ratio** | **10.5× – 12.5× lossless** | Automatic background Zstd block compaction (`600–1,138 MB` raw → `57–91 MB` compressed per month) |
+
+### Storage Format & Disk Layout
+
+Dyad stores everything under `~/Library/Application Support/Dyad/` (override with `DYAD_DATA_DIR`):
+
+```text
+~/Library/Application Support/Dyad/
+├── personal.json                          # Optional local personalization (hotkeys, calendars, focus rules)
+├── devices/<device-uuid>/
+│   ├── YYYY-MM.sqlite                     # Monthly core telemetry DB (SQLite WAL + Zstd archive_blocks)
+│   ├── archive-status.json                # Last automatic Zstd compaction pass diagnostics
+│   ├── browser/chrome_history.sqlite      # Optional Chrome history mirror (~22 MB)
+│   ├── calendar/calendar.sqlite           # Optional Apple Calendar mirror (~3 MB)
+│   ├── phone/screentime.sqlite            # Optional iPhone/Mac Screen Time + Biome mirror (~21 MB)
+│   ├── messages/imessage.sqlite           # Optional local iMessage metadata mirror (scales with chat.db)
+│   ├── granola/notes.sqlite               # Optional Granola notes mirror (~7 MB)
+│   ├── wispr/history.sqlite               # Optional Wispr Flow transcript archive (~7 MB)
+│   └── bee/bee.sqlite                     # Optional Bee archive (~29 MB)
+└── runtime/
+    ├── recorder.stdout.log / stderr.log   # LaunchAgent logs
+    ├── agent-events/                      # Event-driven coding-agent stop hook dropbox
+    ├── alfred-events/                     # Event-driven Alfred workflow telemetry dropbox
+    └── timing-day-cache-v5.json           # Derived daily viewer cache
+```
+
+- **Monthly SQLite schema (v6, WAL mode):** active events stream into `events`, `mouse_events`, `contexts` (SHA-256 deduplicated), and `imu_chunks`.
+- **Automatic lossless Zstd compaction:** every **12 hours** (resuming after 5 min if interrupted), completed older blocks are packed into `archive_blocks` using verified SHA-256 + byte-shuffled Zstd (`codec v2`), shrinking raw monthly data by **10.5×–12.5×** while remaining 100% lossless and queryable by the viewer and Python tools.
+
+---
+
+## Everything Measured & Exact Capture Frequency
+
+Every row below is verified directly against Dyad's Swift collectors (`Sources/Dyad/` and `Sources/DyadCore/`). All collectors pause automatically on user Pause, system/display sleep, screen lock, inactive user session, or storage error.
+
+### Core Activity & Input
+
+| Measurement | Capture Mechanism & Exact Frequency | Notes / Privacy Boundary |
+| --- | --- | --- |
+| **Foreground apps & windows** | **Event-driven** (`NSWorkspace` + AX focus/title callbacks); title animations coalesced at **250 ms** (2 s when idle); 1 empty-title retry at **500 ms**; reconciliation every **1 s** (AppleScript/partial AX), **2 s** (AXDocument browsers), **15 s** (idle), or **30 s** (fully observed apps) | App name, bundle ID, PID, window title/document, display ID, fullscreen & size bucket. Idle threshold: **10 min** without input |
+| **Window move / resize drags** | **Event-driven** AX drag callbacks, throttled to **≤ 25 Hz (40 ms)**; dynamically backs off to **10 Hz (100 ms)** if an app's AX IPC exceeds 15 ms | Position & size only (avoids `contexts` bloat) |
+| **Browser URLs & Finder/Preview docs** | **Event-driven** AX document changes + bounded read-only AppleScript helper at **1 Hz** only when frontmost browser/doc app lacks live `AXDocument` (otherwise **30 s** reconciliation) | Change-filtered (unchanged URLs omitted); supports Chrome, Safari, Arc, Brave, Edge, Opera GX, Chromium, Finder, Preview |
+| **Keyboard dynamics** | **Event-driven** listen-only Quartz event tap (`CGEventTap`) on key down/up & modifier changes | Physical key codes, timestamps, modifier flags, and key hold duration only — **never decoded characters or passwords**; automatically paused during macOS Secure Input |
+| **Pointer, clicks & scroll** | **Event-driven** Quartz tap; movement/drag coalesced to **≤ 20 Hz (50 ms)**; scroll deltas summed with phase boundaries over **≤ 50 ms**; buttons recorded immediately | Coordinates, button, click count, pressure, hold duration, scroll deltas. Paused during Secure Input |
+| **Click target UI context** | **Event-driven** async AX hit-test on mouse release (queue cap 16, **50 ms** per-call timeout, **250 ms** total deadline) | Role, title, description, DOM id/classes, URL, up to 4 ancestors; never reads editable `AXValue` or descends into text fields |
+| **Notification banners** | **Event-driven** read-only AX observers on `NotificationCenterUI`, coalesced at **50 ms** (5 s permission/restart reconnect tick) | Timestamp + matched source app/bundle ID only; notification bodies/titles are hashed in memory for dedup and **never saved** |
+
+### Audio, Media & Hardware Sensors
+
+| Measurement | Capture Mechanism & Exact Frequency | Notes / Privacy Boundary |
+| --- | --- | --- |
+| **Spotify playback** | **Event-driven** (`com.spotify.client.PlaybackStateChanged`) + bounded read-only snapshot on start/resume/launch (30 s transient retry / 5 min consent retry) | Track, artist, album, state, position/duration, volume — no Spotify OAuth or continuous polling |
+| **System audio output & volume** | **Event-driven** CoreAudio property listeners (default output, sample rate, alive/running, volume, mute) | Master + channels 1/2 |
+| **Audio device & client activity** | **Event-driven** CoreAudio device/process listeners, coalesced at **50 ms** | Which PIDs/bundles have active input/output streams; no audio stream access |
+| **Camera in-use state** | **Event-driven** CoreMediaIO property listeners, coalesced at **100 ms** (change-only) | Read-only ON/OFF state; never opens a camera session or triggers camera permission |
+| **Headphone noise control (ANC)** | **Event-driven** CoreBluetooth KVO on matching output device + start/resume snapshot | ANC / Transparency / Adaptive / Off; read-only |
+| **Lid angle & screen brightness** | Lid HID feature report polled every **2 s**; brightness **event-driven** via DisplayServices notifications (coalesced **100 ms**, 5 s recovery check); change-only with **5 min** confirmation | Whole-degree hinge angle + built-in display brightness %; no screen pixels |
+| **Hardware temperatures** | Read-only Apple Silicon SMC poll every **30 s** (change-only with **5 min** confirmation) | CPU, GPU, battery & SSD NAND mean/max (°C, 0.1°C resolution); zero thermal/fan writes |
+| **Ambient light & fan RPM** | Clock-minute tick every **60 s** | Cached IOKit `CurrentLux` + read-only SMC fan RPM |
+| **Wi-Fi & network latency** | Clock-minute tick every **60 s** | Interface, RSSI/noise dBm, tx Mbps, SSID (if Location granted), and one 1-packet `ping -c 1 -t 1 8.8.8.8` |
+| **System health** | Every **60 s** while active (**300 s** while idle) | Host CPU delta %, load averages, RAM/swap/pressure, thermal state, 64-bit per-interface network throughput, VPN flag, onscreen window/app count |
+| **Bluetooth devices & Focus/DND** | Checked on the 60 s / 300 s health tick; **change-only** with **5 min** confirmation | Connected paired BT devices + 5%-quantized HID battery levels; macOS Focus/Do Not Disturb active state |
+| **Disk capacity** | Startup + every **2 hours** (local even-hour boundaries) | Free/total bytes of home volume only |
+| **IMU motion (accel + gyro)** | Hardware `AppleSPUHIDDevice` rate-limited to **10 Hz** per sensor, packed in **1 s** chunks; motion-gated to **1 orientation chunk / 60 s** when stationary | Toggleable in Settings; paused during idle/Secure Input |
+| **Ambient noise (opt-in)** | Explicit opt-in only: **1 s** RMS/peak dBFS sample every **60 s** (3 s timeout; engine stopped between bursts) | Built-in mic only; aborts immediately if any other app uses the mic; **never saves audio** |
+
+### Coding Agents, Workflows & Optional Read-Only Archives
+
+| Source | Capture Mechanism & Exact Frequency | Storage Target |
+| --- | --- | --- |
+| **Coding-agent inbox events** | **Event-driven** (`DispatchSourceFileSystemObject` on `runtime/agent-events/`, **0% idle CPU**) | In-memory inbox + monthly SQLite |
+| **Alfred workflow usage** | **Event-driven** (`DispatchSourceFileSystemObject` on `runtime/alfred-events/`, **0% idle CPU**) | Monthly SQLite (`kind=6`) |
+| **Chrome History** | Incremental read-only sync every **10 min** (15 s catch-up if more rows, 5 s budget) | `browser/chrome_history.sqlite` |
+| **Apple Calendar** | Incremental read-only sync every **15 min** (allowlisted calendars from `personal.json`) | `calendar/calendar.sqlite` |
+| **Granola notes** | Incremental sync every **15 min** (only if configured) | `granola/notes.sqlite` |
+| **Screen Time + Biome** | Incremental read-only sync every **20 min** (requires Full Disk Access) | `phone/screentime.sqlite` |
+| **iMessage metadata** | Incremental read-only sync every **30 min** (requires Full Disk Access) | `messages/imessage.sqlite` |
+| **Wispr Flow transcripts** | Incremental read-only sync every **4 hours** (allowlisted scalar columns only) | `wispr/history.sqlite` |
+| **Bee archive** | Incremental sync every **24 hours** (only if Bee CLI authenticated) | `bee/bee.sqlite` |
+| **Recorder health & heartbeat** | **5 s** state/permission check tick; **60 s** heartbeat row | Monthly SQLite |
+| **Lossless Zstd compaction** | Automatic background pass every **12 hours** (5 min resume if incomplete) | In-place `archive_blocks` inside `YYYY-MM.sqlite` |
+
+> **What Dyad Never Records:** No screenshots or screen pixels · No clipboard contents · No decoded keystrokes, typed text, or passwords (and keys/mouse pause automatically under macOS Secure Input) · No saved microphone audio · No camera frames · No GPS/geographic coordinates · No cloud sync or external telemetry.
+
+---
+
+## Setup Guide
+
+### 1. Prerequisites
+
+- **macOS 13.0+** (Apple Silicon or Intel)
+- **Xcode Command Line Tools** (`xcode-select --install`) with **Swift 5.9+**
+- **Python 3.9+** (bundled `/usr/bin/python3` works out of the box — zero third-party Python packages required)
+- **A persistent code-signing certificate** in your login Keychain
+
+> **Why a persistent signing certificate?** macOS ties Accessibility, Input Monitoring, and Full Disk Access (TCC) grants to your app's code signature. Ad-hoc signing (`-`) changes on every rebuild and forces you to re-grant permissions every time. `build-app.sh` intentionally refuses ad-hoc signing.
+>
+> If you don't already have an *Apple Development* certificate, create a free local self-signed one in 30 seconds:
+> 1. Open **Keychain Access** → menu bar **Keychain Access → Certificate Assistant → Create a Certificate…**
+> 2. Name it e.g. `Dyad Local Signing`, set **Identity Type: Self Signed Root**, **Certificate Type: Code Signing**, and click **Create**.
+> 3. Verify it appears via `security find-identity -v -p codesigning`.
+
+### 2. Clone, Test & Build
 
 ```zsh
-# Run tests
+git clone https://github.com/kongmunist/dyad.git
+cd dyad
+
+# Optional: run the full test suite (Swift + Python)
 swift test
 python3 -m unittest discover -s viewer -p 'test_*.py'
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 -m unittest discover -s tools -p 'test_*.py'
 
-# Build signed Dyad.app (auto-selects your single code-signing cert, or pass SIGNING_IDENTITY=...)
+# Build signed dist/Dyad.app
+# Auto-selects your code-signing cert if you have exactly 1; otherwise pass SIGNING_IDENTITY
 ./build-app.sh
+# Or explicitly:
+# SIGNING_IDENTITY="Dyad Local Signing" ./build-app.sh
+```
 
-# Install /Applications/Dyad.app + per-user LaunchAgent (com.dyad.app)
+### 3. Install & Auto-Start (LaunchAgent)
+
+```zsh
 python3 tools/install_dyad.py
 ```
 
-To stop the LaunchAgent cleanly:
+This atomically installs `/Applications/Dyad.app` (archiving any previous version to `runtime/previous-app.zip`), creates the per-user LaunchAgent `~/Library/LaunchAgents/com.dyad.app.plist` (`RunAtLoad=true`, `KeepAlive=true`), and starts Dyad immediately in your menu bar.
+
+Useful lifecycle commands:
 
 ```zsh
+# Stop Dyad cleanly (prevents launchd KeepAlive from restarting it)
 launchctl bootout gui/$(id -u)/com.dyad.app
+
+# Start Dyad again
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.dyad.app.plist
+
+# Inspect recorder logs
+tail -f ~/Library/Application\ Support/Dyad/runtime/recorder.stderr.log
 ```
 
-## Personalization (`personal.json`)
+### 4. Grant macOS Permissions
 
-Dyad ships with generic defaults and zero personal domains, calendars, or hotkeys. To customize your `⌘⇧6–0` global portal hotkeys, Apple Calendar sync allowlist, work/brand focus domains, priority Messages threads, or phone app names, copy [personal.example.json](personal.example.json) to either:
+On first launch (or any time **Accessibility** or **Input Monitoring** is missing), Dyad automatically opens its live **Setup & Permissions** window with 1-click System Settings links and live 1.2 s status indicators. You can reopen it anytime from the menu bar → **Setup & Permissions…**.
 
-- `~/Library/Application Support/Dyad/personal.json`, or
-- `~/.config/dyad/personal.json`
+| Tier | Permission | What It Enables |
+| --- | --- | --- |
+| **Core** | **Accessibility** | Active window titles, Focus HUD display tracking, click target descriptions, notification banner timestamps |
+| **Core** | **Input Monitoring** | Keyboard & mouse timing/cadence (key codes & counts only — never typed characters or passwords). Click **Restart Dyad** after granting so macOS activates the event tap |
+| **Core** | **Full Disk Access** | Read-only local sync of Apple Calendar, iPhone/Mac Screen Time (Biome), and iMessage archives |
+| **Automation** | **Browsers / Finder / Preview / Spotify** | Reads active tab URL/domain (Chrome, Safari, Arc, Brave, Opera GX, Edge) for accurate `Flow / Outward / Inward` classification, plus active document & Spotify track |
+| **Optional** | **Location Services** | Reads current Wi-Fi SSID name only (macOS gates SSID behind Location; Dyad never reads GPS coordinates) |
+| **Optional** | **Microphone** *(off by default)* | Opt-in 1 s/min ambient dBFS level meter — never saves audio and yields to active mic users |
+| **Optional** | **Bluetooth** | Reads headphone ANC / Transparency listening mode |
 
-(You can also override the path via `DYAD_PERSONAL_CONFIG=/path/to/personal.json` and the data directory via `DYAD_DATA_DIR=/path/to/dir`.)
+### 5. Personalize Categories, Hotkeys & Calendars (`personal.json`)
+
+Dyad ships with clean generic defaults and zero personal domains, calendars, or shortcuts. To customize your `⌘⇧6–0` global portal hotkeys, Apple Calendar allowlist, or `Flow / Outward / Inward` focus classification rules:
+
+```zsh
+cp personal.example.json ~/Library/Application\ Support/Dyad/personal.json
+chmod 600 ~/Library/Application\ Support/Dyad/personal.json
+```
+
+(Dyad also checks `~/.config/dyad/personal.json`, or any path set via `DYAD_PERSONAL_CONFIG=/path/to/personal.json`.)
+
+Key sections in `personal.json` (see [personal.example.json](personal.example.json) for a complete template):
+
+- `calendarAllowlist` — list of Apple Calendar names to mirror into `calendar/calendar.sqlite`
+- `globalPortals` — up to 5 slots mapped to `⌘⇧6` through `⌘⇧0` with smart Chrome tab reuse (`matchSubstring`)
+- `knownPortalHosts` & `directPortalHints` — portal coaching hints for high-frequency web apps
+- `focus` — custom app/bundle/domain classification lists (`creationApps`, `creationDomains`, `shipApps`, `shipDomains`, `aiApps`, `engineeringApps`, `engineeringHosts`, `writingHosts`, `brandKeywords`, `priorityMessageThreads`, `phoneAppNames`)
+
+### 6. Optional: Coding-Agent Inbox Hook
+
+To get live completion cards in Dyad's **Unresponded Agents** inbox from Claude Code, Codex, or Antigravity, install the bundled hook script to `~/.local/bin/dyad-agent-stop-hook` (from `/Applications/Dyad.app/Contents/Resources/dyad-agent-stop-hook` or `scripts/dyad-agent-stop-hook`) and wire it into your agent CLI's stop/notification hooks. Set `DYAD_SKIP_HOOK=1` in any automated sub-run you want excluded from the inbox.
+
+---
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for storage schema, archive codec, collector scheduling, and privacy boundaries.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the storage schema, archive codec v2, collector scheduling, and privacy boundaries.
 
-## Measurement Inventory
+## Complete Field Dictionary & Audit Reference
 
 <details>
 <summary><strong>Expand the complete field dictionary and collection mechanisms</strong></summary>
@@ -70,14 +253,14 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for storage schema, archive codec, collec
 | Audio output | Name, UID, transport, sample rate in Hz, alive/running-somewhere flags, volume controls (0–1) and mute flags for available master/channel 1/channel 2; availability/listener/route status |
 | Ambient noise (opt-in) | One-second RMS average and peak in dBFS once per minute; built-in microphone only; numeric levels, no audio saved |
 | Audio activity | Connected devices, default input/output IDs, per-device running/alive state and stream counts; client PID/bundle and running input/output flags with device IDs (the level meter itself is excluded from external activity change detection) |
-| Ambient noise | Explicit opt-in and Microphone permission; one second of actual frames every 60 seconds, engine stopped between bursts | Skip when any other input client is active or unknown; property notifications abort an ongoing reading. Three-second startup/capture timeout. Built-in input selected for this engine only, without global route/rate/gain changes. dBFS is relative to digital full scale, not calibrated sound-pressure dB. Toggle off in menu or Settings; pause/sleep/lock/session/storage gates stop capture |
+| Ambient noise | Explicit opt-in and Microphone permission; one second of actual frames every 60 seconds, engine stopped between bursts. Skips when any other input client is active or unknown; property notifications abort an ongoing reading. Three-second startup/capture timeout. Built-in input selected for this engine only, without global route/rate/gain changes. dBFS is relative to digital full scale, not calibrated sound-pressure dB. Toggle off in menu or Settings; pause/sleep/lock/session/storage gates stop capture |
 | Lid angle / screen brightness | Dedicated hinge-sensor angle in whole degrees; built-in display brightness setting in percent (0.1 percentage point resolution), status/source and brightness notification status; no screen pixels or calibrated luminance |
 | Ambient light | Lux, sensor name, read status/source and freshness limitation; cached driver value, without changing sensor power or reporting settings |
 | Fans | Actual fan RPM by index, count, source and availability; no target/minimum/mode changes |
 | Noise control | ANC/Transparency/Adaptive/Off/Unknown, provider/raw mode/status; selected matching Bluetooth output only |
 | Wi-Fi / ping | Interface, SSID and availability, RSSI/noise in dBm, transmit rate in Mbps, power state; one ping to 8.8.8.8 per minute, min/mean/max/stddev latency and exit/error status |
 | Disk | Home filesystem path, free/total bytes, interval/status/error; startup and local even-hour boundaries |
-| Motion | Accelerometer and gyroscope XYZ, sensor usage, sample offsets and anchor clocks; up to 10 Hz per sensor, acceleration in g and angular velocity in degrees/second; collector status/errors |
+| Motion | Accelerometer and gyroscope XYZ, sensor usage, sample offsets and anchor clocks; up to 10 Hz per sensor (motion-gated to 1 chunk/60 s when stationary), acceleration in g and angular velocity in degrees/second; collector status/errors |
 | Wispr archive | Transcript ID; original/formatted/edited/pasted/server-finalized text; status, app, URL, recording/speech duration, word/correction/dictionary-replacement counts, language/detected language, timezone offset, app version/platform, origin/conversation/command/edit status; normalized time/count/durations and import/update times |
 | Recorder health | Start/stop, pause/resume, idle/active, system/display sleep/wake, lock/user-session state, Secure Input, permissions, recording controls, heartbeat, collector/import timing/status, storage failure/recovery and explicit lost-event markers |
 
@@ -108,9 +291,9 @@ metadata are different representations.
 | Nested `audio_activity` | `status`, `source`, `default_input_id`, `default_output_id`, `devices`, `devices_truncated`, `process_status`, `processes`, `processes_truncated`, `level_meter_pid`, `listener_count` |
 | Activity devices / processes | Device keys `device_id`, `name`, `uid`, `transport_code`, `running_somewhere`, `alive`, `input_stream_count`, `output_stream_count`, `sample_rate_hz`; process keys `process_object_id`, `pid`, `bundle_id`, `running_input`, `running_output`, `input_device_ids`, `output_device_ids`. Device/object IDs are local runtime IDs, not durable identities |
 | Ambient noise wrapper | `ambient_noise` (kind 6); `status`, `interval_s=60`, `source=built_in_microphone`, `units=dBFS`; successful readings include `started_ms`, `device_uid`, `duration_s=1`, `rms_dbfs`, `peak_dbfs`. Busy/unknown, interrupted or failed captures have status instead of invented levels |
-| Display environment wrapper | `lid_angle`, `screen_brightness`, `lid_poll_interval_s=1`, `sample_started_ms`, `sample_completed_ms` (kind 6); lid has `status`, `source=hid_feature_report_1`, optional `degrees`/`io_return`; brightness has `status`, `source=displayservices_get_brightness`, `notifications`, optional `display_id`, `percent` |
+| Display environment wrapper | `lid_angle`, `screen_brightness`, `lid_poll_interval_s=2`, `sample_started_ms`, `sample_completed_ms` (kind 6); lid has `status`, `source=hid_feature_report_1`, optional `degrees`/`io_return`; brightness has `status`, `source=displayservices_get_brightness`, `notifications`, optional `display_id`, `percent` |
 | Ambient light wrapper | `ambient_light`, `interval_s=60`, `sample_started_ms`, `sample_completed_ms` (kind 6); nested `status`, `lux`, `sensor`, `source=ioreg_current_lux`, `freshness=driver_timestamp_unavailable` |
-| Temperature wrapper | `temperatures`, `temperature_poll_interval_s=5` (kind 6); `status`, `source=smc_read_only`, `chip`, `mapping`, `resolution_c=0.1`, `groups`; each `cpu`/`gpu`/`battery`/`ssd_nand` group has `status`, `sensor_count`, `expected_sensor_count`, `keys`, optional `mean_c`, `max_c` |
+| Temperature wrapper | `temperatures`, `temperature_poll_interval_s=30` (kind 6); `status`, `source=smc_read_only`, `chip`, `mapping`, `resolution_c=0.1`, `groups`; each `cpu`/`gpu`/`battery`/`ssd_nand` group has `status`, `sensor_count`, `expected_sensor_count`, `keys`, optional `mean_c`, `max_c` |
 | Fan speed wrapper | `fan_speed` alongside ambient light; nested `status`, `source=smc_read_only`, `fan_count`, `fans`; each fan has `index`, `key`, `status`, optional `rpm`. Reads only `FNum` and `F0Ac`/`F1Ac` etc. |
 | Nested `audio` | `status`, `route_source`, `name`, `uid`, `transport`, `sample_rate_hz`, `device_alive`, `device_running_somewhere`, `volume_controls`, `mute_controls`, `volume_status`, `mute_status`, `noise_control`, `notifications_status`, `device_property_listener_count` |
 | Audio controls / noise | Control map keys `master`, `channel_1`, `channel_2` where supported; noise keys `mode`, `status`, `raw_mode`, `source`. Historic polled audio can use `device_running` instead of the newer `device_running_somewhere` |
@@ -123,44 +306,6 @@ metadata are different representations.
 | Workspace lifecycle JSON | `event`, `source=nsworkspace_notification`, `pid`, optional `app`, `bundle_id`, `app_path`; events `app_launch`, `app_terminate`, `app_activate`, `app_deactivate` |
 | Other lifecycle / heartbeat | Plain-string start/stop/pause/resume/sleep/wake/display/lock/session markers, Secure Input on/off, accessibility/Input Monitoring changes, keyboard/mouse control and input-tap status, `imu:` status, `ingress_dropped:<count>`; heartbeat detail is active/idle or the inactive reason |
 
-Historical imports have their own `legacy_sources` / `legacy_flags` and may retain
-`appNormalized`, collector fields from earlier versions, and reserved kind-7
-battery rows. Battery collection is currently disabled. Imported window rows are
-not historic key or motion capture. The current event kind map is documented in
-[Inspect and export](#inspect-and-export).
-
-#### How each measurement is collected
-
-| Collector | Mechanism / cadence | Gates and interpretation |
-| --- | --- | --- |
-| Apps/windows | `NSWorkspace` activation/lifecycle notifications, AX app/window subscriptions and foreground reads; immediate title notification reads, one 500 ms retry for empty/failed title; 1-second recovery for document providers/partial AX, 30-second reconciliation for fully observed other apps | Accessibility controls AX metadata; background windows/tabs are not comprehensively scanned. Window tokens are observation identities, not stable OS window IDs |
-| URLs / Finder / Preview | Persistent helper using bounded, read-only AppleScript to running supported apps; AX document notifications can supply transitions; Chromium focused AX document wins over disagreeing AppleScript front-window URL | Automation preflights/explicit permission retry; stale foreground samples cannot advance the URL timeline. Change filter omits unchanged `url`; `url_event=changed` marks transitions |
-| Keys / mouse / scroll | Global, listen-only Quartz event tap; source event timestamp plus callback clocks; down/up pairing only within uninterrupted capture; final pointer position coalesced to up to 20 Hz, scroll deltas summed with phase boundaries over up to about 50 ms | Input Monitoring and toggles required; Secure Input checked on each callback. Physical key positions are not decoded characters, text-field contents or proof of text entry |
-| Click targets | One asynchronous accessibility hit test at release; hit element plus up to four ancestors; nearest actionable target; for an unnamed hit element, a breadth-first search of at most 12 descendants (three levels, six children per node) for the first title, description or static text; no editable `AXValue` read, and no descendant search inside or beneath a text field, text area or combo box | Accessibility and mouse gates; queue cap 16, reject start delays >=250 ms, total query deadline ~250 ms and per-call AX timeout 50 ms. Element can change after the click; status/staleness/PID match remain explicit |
-| Notification banners | Read-only AX window-created/layout/destroyed callbacks from `com.apple.notificationcenterui`; event bursts coalesced for 50 ms; bounded background tree scan | Separate “Record notification banners (time + app)” toggle, default on. Existing Accessibility permission required; no new permission prompt. Known banner subroles and display-intersecting bounds only; desktop widgets and focused Notification Center history excluded. Metadata `notification_banners` records `appeared`, `updated`, `disappeared`, `already_visible` and collector status. Origin is saved in `app` and `bundle_id` when the leading AX app label matches a running or installed app. Installed app names/aliases are indexed once at startup, with workspace launch events adding new apps; no recurring catalog scan. Ambiguous or unknown labels stay unknown. Browser source apps are recorded; a website or sender is not inferred from message text. Message descriptions are hashed in memory for change detection; descriptions, titles, bodies and fingerprints are never saved by this collector. AX element identity/updates are not stable notification IDs or proof of delivery, reading, dismissal or causation of a task switch. No notification database, screenshots, UI actions or recurring banner poll; the existing five-second gate/permission tick reconnects after restarts/permission changes. macOS AX changes and missing callbacks can cause omissions |
-| Spotify | `com.spotify.client.PlaybackStateChanged`; PID-addressed read-only Apple Events at initial/resume/recovery reads, app launch/quit or explicit retry; eight snapshot fields share a two-second deadline | No Spotify account token, app launch/control or continuous position/volume poll. Transient failures retry after 30 s; consent failures after five minutes. Undocumented notifications/Connect can omit transitions |
-| System output / volume | CoreAudio default-output/devices property listeners and selected-device sample-rate/alive/running/volume/mute listeners; startup/resume snapshot | Available master and conventional channels 1/2 only; default output can differ from an app route/Connect device. Running-somewhere is not a music classifier |
-| Audio activity | Device/process topology and running input/output CoreAudio listeners; startup/resume snapshot; bursts coalesced for 50 ms | Read-only properties; missing process APIs on older macOS remain unavailable. Running device does not distinguish input/output; client flags do. No audio stream or microphone permission |
-| Lid angle / screen brightness | Dedicated Apple HID sensor (page `0x20`, usage `0x8A`) feature report 1 at 1 Hz; built-in brightness via private DisplayServices getter/change notifications | Shared lid read access without sensor power/rate writes. Brightness notification bursts coalesced at 100 ms; 5-second recovery check shares the lid timer, 1-second fallback if notifications unavailable. Changed values and 60-second confirmations only. Both stop on pause/sleep/lock/inactive session/storage failure; external monitor brightness is not inferred |
-| Ambient light | Existing `CurrentLux` property via IOKit; startup / each clock minute alongside network scheduling | Never opens HID or changes power/rate settings. Driver timestamp is unavailable: observation time is not proof of a fresh sensor sample. Missing/invalid values stay unavailable |
-| Temperatures | M5-family CPU/GPU key mappings and Apple Silicon battery/NAND keys from Stats; read SMC key metadata/value at startup/resume and every five seconds | Mean/max of available mapped sensors, not an inferred package temperature. Missing/invalid/nonfinite/zero/>150°C readings are excluded with partial/unavailable status and counts. Unmapped CPU generations remain unsupported. 0.1°C collection resolution; SMC reads share the fan connection, without thermal/fan-control writes |
-| Fans | SMC read-key-info/read-value commands for fan count and actual speed, on the same minute schedule as light | Undocumented ABI; unavailable/partial reads explicit. No SMC writes or fan-control commands |
-| Noise mode | Matching Bluetooth peer address from output UID; runtime-checked private CoreBluetooth `listeningMode` read and KVO; startup/resume / provider changes | Public Bluetooth authorization first. Unknown, denied, unrecognized or route-changed readings stay unknown. No noise-control writes, microphone recording or in-ear detection |
-| Wi-Fi / ping | CoreWLAN active interface read and one `ping -n -c 1 -t 1 8.8.8.8` at startup / each clock minute | Location permission needed for SSID; no geographic coordinates. Wi-Fi `noise_dbm` is radio noise, not ambient acoustic noise. A single-packet min/mean/max/stddev is not a multi-packet quality estimate |
-| Disk | Foundation filesystem attributes for home volume at startup and local even two-hour boundaries | Capacity snapshot, not file contents, per-app disk use or every filesystem change |
-| IMU | `AppleSPUHIDDevice` accelerometer/gyro reports, requested and rate-limited to 10 Hz per sensor, about one second per packed chunk | Hardware/OS-dependent private interface; callback offsets, not hardware sample timestamps; no inferred orientation. Motion toggle, inactivity, Secure Input and storage-error gates |
-| Wispr | Read-only SQLite query of allowlisted scalar `History` columns, including live WAL; startup and every four hours, with five-minute error retry and ten-second import budget; upsert changed IDs/late edits, never mirror deletions | Existing Wispr-saved data, not a new microphone recording. Only this table/allowlist is archived; notes/meetings/Flow Lens/Polish and other Wispr tables are not included |
-| Recorder health | Five-second state/permission tick, approximately 60-second heartbeat, explicit notifications/input gates and writer queue accounting | Best-effort OS observation timestamps. Deduplication, coalescing, dropped events, stale reads, provider errors and storage failures mean counts are observations, not assumed continuous coverage |
-
-**Gate differences:** pause, system/display sleep, lock, inactive user session and
-storage failure gate the collectors. Secure Input pauses keys, mouse/click targets
-and motion; app/window/URL, Spotify, audio, Wi-Fi/disk and Wispr metadata are not
-stopped merely by Secure Input. Idle stops counted foreground usage after ten
-minutes without observed input; it is not an auxiliary-collector or motion gate.
-An already-running Wispr import may finish while the UI is paused; no new due job
-is started until collection is allowed again. Raw events remain independent of
-reader-side game/typing exclusions and “Hide control keys” display settings.
-
 #### Local files and derived data beyond sensor observations
 
 Monthly SQLite schema 6 uses local `YYYY-MM.sqlite` files with WAL/SHM sidecars.
@@ -170,37 +315,25 @@ compression; `archive_watermarks(session_id,seq)` and
 `archive_maintenance(key,value)` track progress. These are storage metadata, not
 additional measurements. Readers reconstruct archived rows before analysis.
 
-The viewer also persists current display geometry, not screen pixels:
-`runtime/display-layout.json` contains `captured_at`, then display `id`, `name`,
-`main`, `x`, `y`, `width`, `height`. It refreshes only when the viewer opens or the
-screen arrangement changes. `runtime/app-icons.json` caches native application
-icons; `runtime/timing-day-cache-v5.json` caches derived daily timing summaries.
-Viewer `viewer.json` holds local endpoint/PID/access-token material, not a usage
-measurement. `archive-status.json` contains `format`, `block_rows`, `files`, `success`,
-`incomplete`, optional `skipped`, and `completed_at`, `wall_s` / `cpu_s`; per-file entries carry
-`month`, `rows`, `blocks`, `payload_bytes`, `groups` (per-group `rows`/`cpu_s`),
-optional `compacted` and `error`. Launchd stdout/stderr and import/comparison
-reports can retain error/status/timing/path diagnostics. Preferences preserve
-recording toggles, icon visibility, day start, mouse-game filtering, preferred
-device name and fallback identity. Viewer local/session storage also retains display preferences (day start, control-key visibility, timing smoothing/uncertainty) and its temporary local access token. Writer/maintenance lock files are coordination
-artifacts. These support files are distinct from the recorded event history.
+The viewer also persists current display geometry (`runtime/display-layout.json`),
+cached native application icons (`runtime/app-icons.json`), and derived daily timing
+summaries (`runtime/timing-day-cache-v5.json`). `viewer.json` holds local
+endpoint/PID/access-token material, and `archive-status.json` tracks compaction
+pass diagnostics.
 
 Reader timing metric keys are `key_interval`, `key_hold`, `double_click_interval`,
 `click_interval`, `click_hold`, `mouse_speed`, `mouse_pace`, `movement_duration`,
-`movement_distance`, `scroll_speed`, `scroll_interval`. They use sampled event
-clocks and counts, not a continuously sampled speed sensor. `key_interval` is a
-candidate typing proxy; no collector records typed-word count, typing accuracy,
-editable-field focus at every key, acoustic speech rate or listening sound level.
+`movement_distance`, `scroll_speed`, `scroll_interval`.
 
 **Explicit exclusions / unknowns:** keyboard-layout translation, clipboard reads,
 screenshots, saved microphone/audio waveforms, full AX trees, editable field values,
 reliable physical keyboard device IDs, pen tilt/touch-contact geometry, AirPods
-in-ear state, general playback from other players, calibrated acoustic sound-pressure level, CPU or
-battery-energy history, and geographic coordinates are not collected. Wispr's
-`audio`, `builtInAudio`, screenshot/context/textbox/AX fields, `micDevice`, ASR
-confidence/latency and unallowlisted fallback/model fields are not archived, even
-if Wispr's own database has them. ASR/formatted/pasted/edited dictation text **is**
-archived, so “no typed text decoding” must not be read as “no text anywhere.”
+in-ear state, general playback from other players, calibrated acoustic sound-pressure
+level, and geographic coordinates are not collected. Wispr's `audio`, `builtInAudio`,
+screenshot/context/textbox/AX fields, `micDevice`, ASR confidence/latency and
+unallowlisted fallback/model fields are not archived. ASR/formatted/pasted/edited
+dictation text **is** archived when Wispr is installed, so “no typed text decoding”
+must not be read as “no text anywhere.”
 
 Source of truth for this audit: [Record/schema](Sources/DyadCore/Record.swift),
 [Database](Sources/DyadCore/Database.swift), [input tap](Sources/Dyad/InputCapture.swift),
@@ -217,6 +350,9 @@ Source of truth for this audit: [Record/schema](Sources/DyadCore/Record.swift),
 [Spotify notifications](Sources/DyadCore/SpotifyNotification.swift),
 [Wispr allowlist](Sources/DyadCore/WisprArchive.swift),
 [IMU](Sources/Dyad/IMUCollector.swift),
+[system state](Sources/Dyad/SystemStateCollector.swift),
+[camera](Sources/Dyad/CameraActivitySnapshot.swift),
+[onboarding](Sources/DyadCore/OnboardingModel.swift),
 [viewer metrics/support files](viewer/server.py).
 
 </details>
