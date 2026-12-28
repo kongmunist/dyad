@@ -527,6 +527,241 @@ public enum SystemTelemetry {
         }
         return (audioSample: sample, volumeGesture: volumeGesture)
     }
+
+    // MARK: - Computer Uptime & Per-Category Idle Formatting
+
+    /// Reads `KERN_BOOTTIME` via `sysctl` as Unix epoch seconds (or `nil` on failure).
+    public static func readBootEpochSeconds() -> Double? {
+        var bt = timeval()
+        var sz = MemoryLayout<timeval>.size
+        var mib: [Int32] = [CTL_KERN, KERN_BOOTTIME]
+        guard sysctl(&mib, 2, &bt, &sz, nil, 0) == 0, bt.tv_sec > 0 else { return nil }
+        return Double(bt.tv_sec) + Double(bt.tv_usec) / 1_000_000.0
+    }
+
+    /// Formats computer uptime fields:
+    /// - `uptime_s`: total wall-clock seconds since boot (including sleep, matching macOS `uptime`)
+    /// - `awake_uptime_s`: monotonic awake seconds since boot (excluding sleep, `ProcessInfo.systemUptime`)
+    /// - `boot_epoch_ms`: Unix millisecond boot timestamp
+    public static func uptimeFields(
+        bootEpochS: Double?,
+        nowEpochS: Double,
+        awakeUptimeS: Double
+    ) -> [String: Any] {
+        var out: [String: Any] = [:]
+        if awakeUptimeS.isFinite, awakeUptimeS >= 0 {
+            out["awake_uptime_s"] = Int(awakeUptimeS.rounded())
+        }
+        if let bootEpochS, bootEpochS.isFinite, bootEpochS > 0 {
+            let bootMS = Int64((bootEpochS * 1000.0).rounded())
+            out["boot_epoch_ms"] = bootMS
+            if nowEpochS.isFinite, nowEpochS >= bootEpochS {
+                out["uptime_s"] = Int((nowEpochS - bootEpochS).rounded())
+            }
+        }
+        return out
+    }
+
+    /// Formats per-category computer idle times (in seconds, 0.1 s precision), reconciling
+    /// CoreGraphics `CGEventSource` values with event-tap observed timestamps when available.
+    public static func idleCategoryFields(
+        cgAnyS: Double,
+        cgKeyboardS: Double,
+        cgMouseMoveS: Double,
+        cgMouseClickS: Double,
+        cgScrollS: Double,
+        hidIdleS: Double? = nil,
+        tapIdle: TapCategoryIdleSeconds = TapCategoryIdleSeconds()
+    ) -> [String: Any] {
+        func clean(_ cg: Double, _ tap: Double?) -> NSDecimalNumber? {
+            var best: Double?
+            if cg.isFinite, cg >= 0, cg < 1e9 { best = cg }
+            if let t = tap, t.isFinite, t >= 0, t < 1e9 {
+                best = best.map { min($0, t) } ?? t
+            }
+            guard let v = best else { return nil }
+            return decimal(v, places: 1)
+        }
+        var out: [String: Any] = [:]
+        if let v = clean(cgAnyS, tapIdle.anyS) { out["any_s"] = v }
+        if let v = clean(cgKeyboardS, tapIdle.keyboardS) { out["keyboard_s"] = v }
+        if let v = clean(cgMouseMoveS, tapIdle.mouseMoveS) { out["mouse_move_s"] = v }
+        if let v = clean(cgMouseClickS, tapIdle.mouseClickS) { out["mouse_click_s"] = v }
+        if let v = clean(cgScrollS, tapIdle.scrollS) { out["scroll_s"] = v }
+        if let hid = hidIdleS, hid.isFinite, hid >= 0, hid < 1e9 {
+            out["hid_s"] = decimal(hid, places: 1)
+        }
+        return out
+    }
+}
+
+/// Optional per-category idle durations (seconds) observed directly by the Quartz event tap,
+/// used to reconcile against `CGEventSource` (which can lag during some full-screen apps/games).
+public struct TapCategoryIdleSeconds: Equatable {
+    public var anyS: Double?
+    public var keyboardS: Double?
+    public var mouseMoveS: Double?
+    public var mouseClickS: Double?
+    public var scrollS: Double?
+
+    public init(
+        anyS: Double? = nil,
+        keyboardS: Double? = nil,
+        mouseMoveS: Double? = nil,
+        mouseClickS: Double? = nil,
+        scrollS: Double? = nil
+    ) {
+        self.anyS = anyS
+        self.keyboardS = keyboardS
+        self.mouseMoveS = mouseMoveS
+        self.mouseClickS = mouseClickS
+        self.scrollS = scrollS
+    }
+}
+
+// MARK: - 5-Second Keyboard & Mouse Action Counter
+
+/// Tracks keyboard and mouse action counts over 5-second windows:
+/// - **Bucketed cadence (`flushBucket`)**: emits one compact `input_5s` record per 5-second tick
+///   whenever `kb_actions > 0 || mouse_actions > 0`, plus a single trailing zero bucket when
+///   activity stops (zero storage overhead while idle).
+/// - **Rolling trailing 5 s (`rollingSnapshot`)**: instant snapshot of actions in `[now - 5s, now]`
+///   for embedding inside periodic `system_health` records.
+public struct InputFiveSecondTracker {
+    public enum ActionKind: Equatable {
+        case keyDown
+        case keyUp
+        case keyModifier
+        case mouseClick
+        case mouseMove
+        case mouseScroll
+    }
+
+    public struct Counts: Equatable {
+        public var kbKeyDowns: Int = 0
+        public var kbKeyUps: Int = 0
+        public var kbModifiers: Int = 0
+        public var mouseClicks: Int = 0
+        public var mouseMoves: Int = 0
+        public var mouseScrolls: Int = 0
+
+        public init(
+            kbKeyDowns: Int = 0,
+            kbKeyUps: Int = 0,
+            kbModifiers: Int = 0,
+            mouseClicks: Int = 0,
+            mouseMoves: Int = 0,
+            mouseScrolls: Int = 0
+        ) {
+            self.kbKeyDowns = kbKeyDowns
+            self.kbKeyUps = kbKeyUps
+            self.kbModifiers = kbModifiers
+            self.mouseClicks = mouseClicks
+            self.mouseMoves = mouseMoves
+            self.mouseScrolls = mouseScrolls
+        }
+
+        /// Total keyboard actions (`keyDown + keyUp + flagsChanged`).
+        public var kbActions: Int { kbKeyDowns + kbKeyUps + kbModifiers }
+        /// Total mouse actions (`button down/up + move/drag + scroll wheel`).
+        public var mouseActions: Int { mouseClicks + mouseMoves + mouseScrolls }
+        public var isZero: Bool { kbActions == 0 && mouseActions == 0 }
+
+        public func dictionary(windowSeconds: Double) -> [String: Any] {
+            [
+                "window_s": SystemTelemetry.decimal(windowSeconds, places: 1),
+                "kb_actions": kbActions,
+                "kb_key_downs": kbKeyDowns,
+                "kb_key_ups": kbKeyUps,
+                "kb_modifiers": kbModifiers,
+                "mouse_actions": mouseActions,
+                "mouse_clicks": mouseClicks,
+                "mouse_moves": mouseMoves,
+                "mouse_scrolls": mouseScrolls,
+            ]
+        }
+    }
+
+    public static let windowNS: Int64 = 5_000_000_000
+    private var bucket = Counts()
+    private var bucketStartNS: Int64?
+    private var previousBucketWasNonZero = false
+    private var rollingRing: [(ns: Int64, kind: ActionKind)] = []
+
+    public init() {}
+
+    public mutating func record(_ kind: ActionKind, continuousNS: Int64) {
+        if bucketStartNS == nil {
+            bucketStartNS = continuousNS
+        }
+        switch kind {
+        case .keyDown: bucket.kbKeyDowns += 1
+        case .keyUp: bucket.kbKeyUps += 1
+        case .keyModifier: bucket.kbModifiers += 1
+        case .mouseClick: bucket.mouseClicks += 1
+        case .mouseMove: bucket.mouseMoves += 1
+        case .mouseScroll: bucket.mouseScrolls += 1
+        }
+        rollingRing.append((continuousNS, kind))
+        if rollingRing.count > 4096 {
+            pruneRolling(nowNS: continuousNS)
+        }
+    }
+
+    private mutating func pruneRolling(nowNS: Int64) {
+        let cutoff = nowNS - Self.windowNS
+        rollingRing.removeAll { $0.ns < cutoff }
+    }
+
+    /// Returns exact counts observed during the trailing 5 seconds `[nowNS - 5s, nowNS]`.
+    public mutating func rollingSnapshot(nowNS: Int64) -> Counts {
+        pruneRolling(nowNS: nowNS)
+        let cutoff = nowNS - Self.windowNS
+        var out = Counts()
+        for entry in rollingRing where entry.ns >= cutoff && entry.ns <= nowNS {
+            switch entry.kind {
+            case .keyDown: out.kbKeyDowns += 1
+            case .keyUp: out.kbKeyUps += 1
+            case .keyModifier: out.kbModifiers += 1
+            case .mouseClick: out.mouseClicks += 1
+            case .mouseMove: out.mouseMoves += 1
+            case .mouseScroll: out.mouseScrolls += 1
+            }
+        }
+        return out
+    }
+
+    /// Drains the current 5-second bucket and returns a telemetry dictionary if active OR on the
+    /// single trailing zero transition after activity stops (returns `nil` during sustained idle).
+    public mutating func flushBucket(nowNS: Int64, nominalWindowS: Double = 5.0) -> [String: Any]? {
+        let counts = bucket
+        let start = bucketStartNS
+        bucket = Counts()
+        bucketStartNS = nowNS
+
+        if counts.isZero {
+            guard previousBucketWasNonZero else { return nil }
+            previousBucketWasNonZero = false
+        } else {
+            previousBucketWasNonZero = true
+        }
+
+        let elapsedS: Double
+        if let start, nowNS > start {
+            elapsedS = min(60.0, max(0.1, Double(nowNS - start) / 1_000_000_000.0))
+        } else {
+            elapsedS = nominalWindowS
+        }
+        return counts.dictionary(windowSeconds: elapsedS)
+    }
+
+    /// Resets transient bucket & ring state across sleep/lock/pause boundaries.
+    public mutating func reset() {
+        bucket = Counts()
+        bucketStartNS = nil
+        previousBucketWasNonZero = false
+        rollingRing.removeAll(keepingCapacity: false)
+    }
 }
 
 // MARK: - Monotonic Idle-Aware Health Scheduler

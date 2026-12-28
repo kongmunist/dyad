@@ -28,7 +28,12 @@ final class SystemStateCollector {
     /// Captures one scheduled sample on a background utility queue.
     /// Returns `(systemHealthPayload, rawChangeOnlyStates)` — the caller applies deduplication only
     /// after `EventWriter.submit` succeeds so a rejected write never suppresses future transitions.
-    func sample60s(epochMS: Int64, intervalSeconds: Int = 60) -> (health: [String: Any], stateFields: [String: [String: Any]]) {
+    func sample60s(
+        epochMS: Int64,
+        intervalSeconds: Int = 60,
+        tapIdle: TapCategoryIdleSeconds = TapCategoryIdleSeconds(),
+        input5s: [String: Any]? = nil
+    ) -> (health: [String: Any], stateFields: [String: [String: Any]]) {
         let nowMono = ProcessInfo.processInfo.systemUptime
         let actualIntervalS: Int
         if let prevMono = prevSampleMonotonicS, nowMono > prevMono {
@@ -41,7 +46,22 @@ final class SystemStateCollector {
         var health: [String: Any] = [
             "interval_s": actualIntervalS,
             "thermal_state": SystemTelemetry.thermalStateLabel(rawValue: ProcessInfo.processInfo.thermalState.rawValue),
+            "screen_locked": Self.readScreenLocked(),
         ]
+        health.merge(
+            SystemTelemetry.uptimeFields(
+                bootEpochS: SystemTelemetry.readBootEpochSeconds(),
+                nowEpochS: Double(epochMS) / 1000.0,
+                awakeUptimeS: nowMono
+            )
+        ) { _, new in new }
+        let idleCats = Self.readIdleByCategory(tapIdle: tapIdle)
+        if !idleCats.isEmpty {
+            health["idle_by_category_s"] = idleCats
+        }
+        if let input5s {
+            health["input_5s"] = input5s
+        }
 
         // 1. CPU usage (delta over interval) + load averages
         if let currCPU = SystemTelemetry.readHostCPUTicks() {
@@ -105,6 +125,57 @@ final class SystemStateCollector {
         return (
             health: ["system_health": health, "observed_epoch_ms": epochMS],
             stateFields: stateFields
+        )
+    }
+
+    // MARK: - Screen Lock & Per-Category Idle Time
+
+    private static func readScreenLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return session["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    private static func readHIDIdleSeconds() -> Double? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let num = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber else {
+            return nil
+        }
+        return num.doubleValue / 1_000_000_000.0
+    }
+
+    private static func readIdleByCategory(tapIdle: TapCategoryIdleSeconds) -> [String: Any] {
+        let anyType = CGEventType(rawValue: UInt32.max)!
+        let cgAny = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyType)
+        let cgKB = min(
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyUp),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .flagsChanged)
+        )
+        let cgMove = min(
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDragged),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .rightMouseDragged),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .otherMouseDragged)
+        )
+        let cgClick = min(
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .rightMouseDown),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .otherMouseDown),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .rightMouseUp),
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .otherMouseUp)
+        )
+        let cgScroll = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .scrollWheel)
+        return SystemTelemetry.idleCategoryFields(
+            cgAnyS: cgAny,
+            cgKeyboardS: cgKB,
+            cgMouseMoveS: cgMove,
+            cgMouseClickS: cgClick,
+            cgScrollS: cgScroll,
+            hidIdleS: readHIDIdleSeconds(),
+            tapIdle: tapIdle
         )
     }
 

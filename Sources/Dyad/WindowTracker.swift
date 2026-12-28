@@ -139,7 +139,7 @@ final class WindowTracker {
         let distributed = DistributedNotificationCenter.default()
         for (name, isLocked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
             distributedTokens.append(distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
-                self?.locked = isLocked; self?.boundary(isLocked ? "locked" : "unlocked")
+                self?.updateScreenLock(isLocked, source: "distributed_notification")
             })
         }
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
@@ -149,6 +149,8 @@ final class WindowTracker {
         secure = IsSecureEventInputEnabled()
         secureSince = secure ? Date() : nil
         writer.submit(Record(kind: .lifecycle, payload: "start"))
+        emitScreenLockMetadata(locked: locked, source: "startup")
+        if locked { writer.submit(Record(kind: .lifecycle, payload: "locked")) }
         if secure { writer.submit(Record(kind: .lifecycle, payload: "secure_input_on")) }
         refresh()
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.tick() }
@@ -209,7 +211,38 @@ final class WindowTracker {
         writer.submit(Record(kind: .lifecycle, payload: name))
         refresh(); writer.flushSoon()
     }
+    private func emitScreenLockMetadata(locked: Bool, source: String, stamp: Stamp = .now()) {
+        let fields: [String: Any] = [
+            "screen_lock": ["locked": locked, "source": source],
+            "observed_epoch_ms": stamp.epochMS,
+        ]
+        if let payload = TelemetryJSON.encode(fields) {
+            writer.submit(Record(stamp: stamp, kind: .metadata, payload: payload))
+        }
+    }
+    private func updateScreenLock(_ isLocked: Bool, source: String) {
+        guard locked != isLocked else { return }
+        locked = isLocked
+        emitScreenLockMetadata(locked: isLocked, source: source)
+        boundary(isLocked ? "locked" : "unlocked")
+    }
+    private func reconcileScreenLock() {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return }
+        let sessionLocked = session["CGSSessionScreenIsLocked"] as? Bool ?? false
+        if sessionLocked != locked {
+            updateScreenLock(sessionLocked, source: "session_reconcile")
+        }
+    }
+    private func flushFiveSecondInputCadence() {
+        guard inactiveReason == nil, writer.error == nil else { return }
+        guard let bucket = keyboard.flushCompletedFiveSecondBucket() else { return }
+        let stamp = Stamp.now()
+        if let payload = TelemetryJSON.encode(["input_5s": bucket, "observed_epoch_ms": stamp.epochMS]) {
+            writer.submit(Record(stamp: stamp, kind: .metadata, pid: latestContext?.pid, payload: payload))
+        }
+    }
     private func tick() {
+        reconcileScreenLock()
         if (keysEnabled || mouseEnabled) && !CGPreflightListenEventAccess() {
             keysEnabled = false; mouseEnabled = false; keyboard.stop()
             writer.submit(Record(kind: .lifecycle, payload: "input_monitoring_lost"))
@@ -222,6 +255,7 @@ final class WindowTracker {
         }
         syncSecureInput()
         pollClipboardCadence()
+        flushFiveSecondInputCadence()
         let now = Date()
         if now.timeIntervalSince(lastReconcile) >= 30 || !trust {
             lastReconcile = now; refresh()
@@ -290,6 +324,14 @@ final class WindowTracker {
     /// Live rolling input rate (keys/min, clicks/min, keys in last 30s) from InputCapture.
     var recentInputActivity: (keysPerMin: Double, clicksPerMin: Double, keysLast30s: Int) {
         keyboard.recentActivity(windowSeconds: 120.0)
+    }
+    /// Per-category idle seconds observed by the event tap (for `system_health`).
+    var perCategoryTapIdleSeconds: TapCategoryIdleSeconds {
+        keyboard.perCategoryIdleSeconds()
+    }
+    /// Trailing 5-second keyboard & mouse action snapshot (for `system_health`).
+    var rollingInput5sSnapshot: [String: Any] {
+        keyboard.rollingInput5s()
     }
     private var inputIsIdle: Bool {
         // The event tap is direct evidence of activity. Core Graphics' session idle

@@ -725,4 +725,117 @@ final class SystemTelemetryTests: XCTestCase {
         XCTAssertEqual(storedReplaced.text, "restored text")
         XCTAssertEqual(storedReplaced.attCount, 0, "Stale attachment from old message A must be removed on source replacement")
     }
+
+    // MARK: - Computer Uptime, Per-Category Idle & 5-Second Input Action Cadence
+
+    func testComputerUptimeFieldsAndLiveBootTime() {
+        let fields = SystemTelemetry.uptimeFields(
+            bootEpochS: 1_798_000_000.25,
+            nowEpochS: 1_798_100_000.75,
+            awakeUptimeS: 72_345.6
+        )
+        XCTAssertEqual(fields["uptime_s"] as? Int, 100_001)
+        XCTAssertEqual(fields["awake_uptime_s"] as? Int, 72_346)
+        XCTAssertEqual(fields["boot_epoch_ms"] as? Int64, 1_798_000_000_250)
+
+        // Live kernel boottime must be positive and plausible on macOS
+        let liveBoot = SystemTelemetry.readBootEpochSeconds()
+        XCTAssertNotNil(liveBoot)
+        XCTAssertGreaterThan(liveBoot ?? 0, 1_600_000_000)
+    }
+
+    func testIdleCategoryFieldsReconcileCGAndTap() {
+        let fields = SystemTelemetry.idleCategoryFields(
+            cgAnyS: 45.24,
+            cgKeyboardS: 120.76,
+            cgMouseMoveS: 600.0,
+            cgMouseClickS: 615.49,
+            cgScrollS: 590.12,
+            hidIdleS: 45.3,
+            tapIdle: TapCategoryIdleSeconds(
+                anyS: 12.04,
+                keyboardS: 12.04,
+                mouseMoveS: 700.0, // CG is smaller -> CG wins
+                mouseClickS: nil,
+                scrollS: 40.56
+            )
+        )
+        XCTAssertEqual((fields["any_s"] as? NSDecimalNumber)?.stringValue, "12")
+        XCTAssertEqual((fields["keyboard_s"] as? NSDecimalNumber)?.stringValue, "12")
+        XCTAssertEqual((fields["mouse_move_s"] as? NSDecimalNumber)?.stringValue, "600")
+        XCTAssertEqual((fields["mouse_click_s"] as? NSDecimalNumber)?.stringValue, "615.5")
+        XCTAssertEqual((fields["scroll_s"] as? NSDecimalNumber)?.stringValue, "40.6")
+        XCTAssertEqual((fields["hid_s"] as? NSDecimalNumber)?.stringValue, "45.3")
+
+        // Non-finite or negative values are dropped cleanly
+        let partial = SystemTelemetry.idleCategoryFields(
+            cgAnyS: .nan,
+            cgKeyboardS: -1.0,
+            cgMouseMoveS: .infinity,
+            cgMouseClickS: 3.44,
+            cgScrollS: 0.0,
+            hidIdleS: .nan
+        )
+        XCTAssertNil(partial["any_s"])
+        XCTAssertNil(partial["keyboard_s"])
+        XCTAssertNil(partial["mouse_move_s"])
+        XCTAssertNil(partial["hid_s"])
+        XCTAssertEqual((partial["mouse_click_s"] as? NSDecimalNumber)?.stringValue, "3.4")
+        XCTAssertEqual((partial["scroll_s"] as? NSDecimalNumber)?.stringValue, "0")
+    }
+
+    func testFiveSecondInputTrackerBucketAndRollingWindow() {
+        var tracker = InputFiveSecondTracker()
+        let t0: Int64 = 100_000_000_000 // 100 s
+
+        // Idle initially -> no emission
+        XCTAssertNil(tracker.flushBucket(nowNS: t0))
+
+        // Record keyboard + mouse events inside a 5s window
+        tracker.record(.keyDown, continuousNS: t0 + 1_000_000_000)
+        tracker.record(.keyUp, continuousNS: t0 + 1_100_000_000)
+        tracker.record(.keyModifier, continuousNS: t0 + 2_000_000_000)
+        tracker.record(.mouseMove, continuousNS: t0 + 3_000_000_000)
+        tracker.record(.mouseClick, continuousNS: t0 + 3_500_000_000)
+        tracker.record(.mouseScroll, continuousNS: t0 + 4_000_000_000)
+
+        // Rolling 5s snapshot at t0 + 5s includes all 6 events
+        let snap1 = tracker.rollingSnapshot(nowNS: t0 + 5_000_000_000)
+        XCTAssertEqual(snap1.kbActions, 3)
+        XCTAssertEqual(snap1.kbKeyDowns, 1)
+        XCTAssertEqual(snap1.kbKeyUps, 1)
+        XCTAssertEqual(snap1.kbModifiers, 1)
+        XCTAssertEqual(snap1.mouseActions, 3)
+        XCTAssertEqual(snap1.mouseClicks, 1)
+        XCTAssertEqual(snap1.mouseMoves, 1)
+        XCTAssertEqual(snap1.mouseScrolls, 1)
+
+        // Bucket flush at t0 + 5s emits active counts
+        let flushed1 = tracker.flushBucket(nowNS: t0 + 5_000_000_000)
+        XCTAssertNotNil(flushed1)
+        XCTAssertEqual(flushed1?["kb_actions"] as? Int, 3)
+        XCTAssertEqual(flushed1?["mouse_actions"] as? Int, 3)
+
+        // Next 5s bucket is idle -> emits ONE trailing zero row
+        let flushed2 = tracker.flushBucket(nowNS: t0 + 10_000_000_000)
+        XCTAssertNotNil(flushed2)
+        XCTAssertEqual(flushed2?["kb_actions"] as? Int, 0)
+        XCTAssertEqual(flushed2?["mouse_actions"] as? Int, 0)
+
+        // Subsequent idle 5s buckets emit nil (zero idle bloat)
+        XCTAssertNil(tracker.flushBucket(nowNS: t0 + 15_000_000_000))
+
+        // Rolling 5s snapshot at t0 + 8.2s drops events older than t0 + 3.2s (keeps only click + scroll)
+        let snapLater = tracker.rollingSnapshot(nowNS: t0 + 8_200_000_000)
+        XCTAssertEqual(snapLater.kbActions, 0)
+        XCTAssertEqual(snapLater.mouseActions, 2)
+        XCTAssertEqual(snapLater.mouseClicks, 1)
+        XCTAssertEqual(snapLater.mouseScrolls, 1)
+
+        // Reset clears rolling + trailing state
+        tracker.record(.keyDown, continuousNS: t0 + 20_000_000_000)
+        tracker.reset()
+        XCTAssertEqual(tracker.rollingSnapshot(nowNS: t0 + 20_500_000_000).kbActions, 0)
+        XCTAssertNil(tracker.flushBucket(nowNS: t0 + 25_000_000_000))
+    }
 }

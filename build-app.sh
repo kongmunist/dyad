@@ -43,8 +43,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleName</key><string>Dyad</string>
 <key>CFBundleDisplayName</key><string>Dyad</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.21.6</string>
-<key>CFBundleVersion</key><string>96</string>
+<key>CFBundleShortVersionString</key><string>1.21.7</string>
+<key>CFBundleVersion</key><string>97</string>
 <key>NSMicrophoneUsageDescription</key><string>Dyad measures one second of ambient sound level per minute when enabled. It saves only average and peak levels, never audio, and yields to other microphone users.</string>
 <key>NSBluetoothAlwaysUsageDescription</key><string>Dyad reads your headphones’ noise-control mode for your local listening history.</string>
 <key>NSAppleEventsUsageDescription</key><string>Dyad reads the active browser URL, Finder/Preview document, and Spotify playback for your local activity history.</string>

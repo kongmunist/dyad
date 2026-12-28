@@ -1182,6 +1182,8 @@ final class AuxiliaryCollectors {
             nowMonotonicS: ProcessInfo.processInfo.systemUptime,
             isIdle: isIdle
         )
+        let tapIdle = tracker.perCategoryTapIdleSeconds
+        let input5s = tracker.rollingInput5sSnapshot
         environmentQueue.async { [weak self] in
             guard let self else { return }
             let stamp = Stamp.now()
@@ -1189,7 +1191,12 @@ final class AuxiliaryCollectors {
                 "sample_started_ms": stamp.epochMS, "sample_completed_ms": Stamp.now().epochMS]
             let battery = BatterySnapshot.read()
             let sysSample = healthDecision.shouldRun
-                ? self.systemState.sample60s(epochMS: stamp.epochMS, intervalSeconds: healthDecision.nominalIntervalS)
+                ? self.systemState.sample60s(
+                    epochMS: stamp.epochMS,
+                    intervalSeconds: healthDecision.nominalIntervalS,
+                    tapIdle: tapIdle,
+                    input5s: input5s
+                )
                 : nil
             DispatchQueue.main.async {
                 guard self.running, self.generation == currentGeneration, self.envGeneration == currentEnvGen,

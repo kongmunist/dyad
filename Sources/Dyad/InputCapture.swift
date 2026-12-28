@@ -14,6 +14,11 @@ final class InputCapture {
     private var keysEnabled = false
     private var mouseEnabled = false
     private var lastCapturedInputNS: Int64?
+    private var lastKeyNS: Int64?
+    private var lastMouseMoveNS: Int64?
+    private var lastMouseClickNS: Int64?
+    private var lastScrollNS: Int64?
+    private var fiveSecondTracker = InputFiveSecondTracker()
     private var recentKeyNS: [Int64] = []   // Ring of recent non-repeat keyDown continuousNS (last 2m)
     private var recentClickNS: [Int64] = [] // Ring of recent mouseDown continuousNS (last 2m)
     private var keyCaptureGeneration = 0 // Lock protected; invalidates held keys across gaps.
@@ -66,6 +71,44 @@ final class InputCapture {
         let elapsed = Stamp.now().continuousNS - last
         return elapsed >= 0 ? Double(elapsed) / 1_000_000_000.0 : nil
     }
+    /// Per-category idle seconds observed by the event tap (for reconciling against CGEventSource).
+    func perCategoryIdleSeconds() -> TapCategoryIdleSeconds {
+        let nowNS = Stamp.now().continuousNS
+        lock.lock()
+        let any = lastCapturedInputNS
+        let kb = lastKeyNS
+        let mv = lastMouseMoveNS
+        let ck = lastMouseClickNS
+        let sc = lastScrollNS
+        lock.unlock()
+        func sec(_ ts: Int64?) -> Double? {
+            guard let ts, nowNS >= ts else { return nil }
+            return Double(nowNS - ts) / 1_000_000_000.0
+        }
+        return TapCategoryIdleSeconds(
+            anyS: sec(any),
+            keyboardS: sec(kb),
+            mouseMoveS: sec(mv),
+            mouseClickS: sec(ck),
+            scrollS: sec(sc)
+        )
+    }
+    /// Rolling trailing 5-second keyboard & mouse action counts for `system_health`.
+    func rollingInput5s() -> [String: Any] {
+        let nowNS = Stamp.now().continuousNS
+        lock.lock()
+        let counts = fiveSecondTracker.rollingSnapshot(nowNS: nowNS)
+        lock.unlock()
+        return counts.dictionary(windowSeconds: 5.0)
+    }
+    /// Drains the completed 5-second cadence bucket (returns `nil` during sustained idle).
+    func flushCompletedFiveSecondBucket() -> [String: Any]? {
+        let nowNS = Stamp.now().continuousNS
+        lock.lock()
+        let out = fiveSecondTracker.flushBucket(nowNS: nowNS, nominalWindowS: 5.0)
+        lock.unlock()
+        return out
+    }
     /// Live rolling input rate (keys/min, clicks/min, keys in last 30s) from the in-memory ring buffer.
     func recentActivity(windowSeconds: Double = 120.0) -> (keysPerMin: Double, clicksPerMin: Double, keysLast30s: Int) {
         let nowNS = Stamp.now().continuousNS
@@ -95,7 +138,13 @@ final class InputCapture {
         lock.lock(); keyCaptureGeneration += 1; lock.unlock()
     }
     func setAllowed(_ allowed: Bool) {
-        lock.lock(); if self.allowed != allowed { keyCaptureGeneration += 1 }; self.allowed = allowed; lock.unlock()
+        lock.lock()
+        if self.allowed != allowed {
+            keyCaptureGeneration += 1
+            if !allowed { fiveSecondTracker.reset() }
+        }
+        self.allowed = allowed
+        lock.unlock()
     }
     func configure(keys: Bool, mouse: Bool) {
         lock.lock(); if keysEnabled != keys || mouseEnabled != mouse { keyCaptureGeneration += 1 }; keysEnabled = keys; mouseEnabled = mouse; lock.unlock()
@@ -206,7 +255,32 @@ final class InputCapture {
         }
         let now = Stamp.now()
         // Every observed movement is activity, even when mouse storage is off.
-        lock.lock(); lastCapturedInputNS = now.continuousNS; lock.unlock()
+        let actionKind: InputFiveSecondTracker.ActionKind
+        if type == .keyDown {
+            actionKind = .keyDown
+        } else if type == .keyUp {
+            actionKind = .keyUp
+        } else if type == .flagsChanged {
+            actionKind = .keyModifier
+        } else if type == .scrollWheel {
+            actionKind = .mouseScroll
+        } else if [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(type) {
+            actionKind = .mouseMove
+        } else {
+            actionKind = .mouseClick
+        }
+        lock.lock()
+        lastCapturedInputNS = now.continuousNS
+        switch actionKind {
+        case .keyDown, .keyUp, .keyModifier: lastKeyNS = now.continuousNS
+        case .mouseMove: lastMouseMoveNS = now.continuousNS
+        case .mouseClick: lastMouseClickNS = now.continuousNS
+        case .mouseScroll: lastScrollNS = now.continuousNS
+        }
+        if capture {
+            fiveSecondTracker.record(actionKind, continuousNS: now.continuousNS)
+        }
+        lock.unlock()
         guard capture else { return }
         let absoluteNS = Stamp.nanoseconds(mach_absolute_time())
         let source = event.timestamp
