@@ -61,6 +61,7 @@ Dyad stores everything under `~/Library/Application Support/Dyad/` (override wit
 │   ├── YYYY-MM.sqlite                     # Monthly core telemetry DB (SQLite WAL + Zstd archive_blocks)
 │   ├── archive-status.json                # Last automatic Zstd compaction pass diagnostics
 │   ├── browser/chrome_history.sqlite      # Optional Chrome history mirror (~22 MB)
+│   ├── prompts/prompts.sqlite             # Optional AI prompt archive (Captain, Claude Code, Codex, Antigravity)
 │   ├── calendar/calendar.sqlite           # Optional Apple Calendar mirror (~3 MB)
 │   ├── phone/screentime.sqlite            # Optional iPhone/Mac Screen Time + Biome mirror (~21 MB)
 │   ├── messages/imessage.sqlite           # Optional local iMessage metadata mirror (scales with chat.db)
@@ -121,6 +122,7 @@ Every row below is verified directly against Dyad's Swift collectors (`Sources/D
 | **Coding-agent inbox events** | **Event-driven** (`DispatchSourceFileSystemObject` on `runtime/agent-events/`, **0% idle CPU**) | In-memory inbox + monthly SQLite |
 | **Alfred workflow usage** | **Event-driven** (`DispatchSourceFileSystemObject` on `runtime/alfred-events/`, **0% idle CPU**) | Monthly SQLite (`kind=6`) |
 | **Chrome History** | Incremental read-only sync every **10 min** (15 s catch-up if more rows, 5 s budget) | `browser/chrome_history.sqlite` |
+| **AI Prompt Archive** | Incremental read-only sync every **10 min** (Captain `captain.db` + Claude Code / Codex / Antigravity `history.jsonl`; inode/byte-offset fast no-op) | `prompts/prompts.sqlite` |
 | **Apple Calendar** | Incremental read-only sync every **15 min** (allowlisted calendars from `personal.json`) | `calendar/calendar.sqlite` |
 | **Granola notes** | Incremental sync every **15 min** (only if configured) | `granola/notes.sqlite` |
 | **Screen Time + Biome** | Incremental read-only sync every **20 min** (requires Full Disk Access) | `phone/screentime.sqlite` |

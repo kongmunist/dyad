@@ -29,6 +29,8 @@ final class AuxiliaryCollectors {
     private let beeConfigURL: URL
     private let imessageQueue = DispatchQueue(label: "Dyad.imessage", qos: .utility)
     private let imessageDestination: URL
+    private let aiPromptsQueue = DispatchQueue(label: "Dyad.ai-prompts", qos: .utility)
+    private let aiPromptsDestination: URL
     private let device: DeviceIdentity
     private let documentPollingOverride: Bool?
     private var wisprBusy = false
@@ -59,6 +61,10 @@ final class AuxiliaryCollectors {
     private var nextIMessage = Date.distantPast
     private var lastIMessageStatus: String?
     private var lastIMessageDeniedLoggedAt = Date.distantPast
+    private var aiPromptsBusy = false
+    private var nextAIPrompts = Date.distantPast
+    private var lastAIPromptsStatus: String?
+    private var lastAIPromptsMissingLoggedAt = Date.distantPast
     private var timer: Timer?
     private var running = false
     private var nextForeground = Date.distantPast
@@ -109,6 +115,7 @@ final class AuxiliaryCollectors {
         granolaDestination = deviceDirectory.appendingPathComponent("granola/notes.sqlite")
         beeDestination = deviceDirectory.appendingPathComponent("bee/bee.sqlite")
         imessageDestination = deviceDirectory.appendingPathComponent("messages/imessage.sqlite")
+        aiPromptsDestination = deviceDirectory.appendingPathComponent("prompts/prompts.sqlite")
         let runtimeDirectory = deviceDirectory
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -362,6 +369,35 @@ final class AuxiliaryCollectors {
             group.leave()
         }
 
+        let aiPromptsDest = aiPromptsDestination
+        group.enter()
+        aiPromptsQueue.async {
+            var promptReports: [Any] = []
+            var promptError: String?
+            var promptFull = fullScan
+            for _ in 0..<8 {
+                do {
+                    let r = try AIPromptArchive.sync(
+                        destination: aiPromptsDest,
+                        device: dev,
+                        timeBudget: 5.0,
+                        fullScan: promptFull
+                    )
+                    promptReports.append(encodeObject(r))
+                    promptFull = false
+                    if !r.hasMore || r.status != "imported" { break }
+                } catch {
+                    promptError = String(describing: error)
+                    break
+                }
+            }
+            lock.lock()
+            summary["ai_prompts_batches"] = promptReports
+            if let promptError { summary["ai_prompts_error"] = promptError }
+            lock.unlock()
+            group.leave()
+        }
+
         group.notify(queue: DispatchQueue.global(qos: .utility)) {
             lock.lock()
             summary["completed_ms"] = Stamp.now().epochMS
@@ -529,6 +565,7 @@ final class AuxiliaryCollectors {
         if !granolaBusy { deadlines.append(nextGranola) }
         if !beeBusy { deadlines.append(nextBee) }
         if !imessageBusy { deadlines.append(nextIMessage) }
+        if !aiPromptsBusy { deadlines.append(nextAIPrompts) }
         let seconds = Int64(now.timeIntervalSince1970)
         if !networkBusy {
             deadlines.append(lastMinute == seconds / 60 ? Date(timeIntervalSince1970: Double((seconds / 60 + 1) * 60)) : now)
@@ -578,6 +615,7 @@ final class AuxiliaryCollectors {
         if !granolaBusy && Date() >= nextGranola { sampleGranola() }
         if !beeBusy && Date() >= nextBee { sampleBee() }
         if !imessageBusy && Date() >= nextIMessage { sampleIMessage() }
+        if !aiPromptsBusy && Date() >= nextAIPrompts { sampleAIPrompts() }
         let seconds = Int64(Date().timeIntervalSince1970)
         if seconds / 60 != lastMinute {
             lastMinute = seconds / 60
@@ -980,6 +1018,73 @@ final class AuxiliaryCollectors {
                     shouldEmit = true
                 }
                 self.lastIMessageStatus = status
+                if shouldEmit && self.tracker.collectorsAllowed {
+                    self.record(.metadata, fields)
+                }
+            }
+        }
+    }
+    private func sampleAIPrompts() {
+        aiPromptsBusy = true; nextAIPrompts = Date().addingTimeInterval(10 * 60)
+        let currentGeneration = generation
+        let destination = aiPromptsDestination, device = device
+        aiPromptsQueue.async { [weak self] in
+            var fields: [String: Any] = ["collector": "ai_prompts", "interval_s": 10 * 60]
+            var status = "error"
+            var hasMore = false
+            var failed = false
+            do {
+                let report = try AIPromptArchive.sync(
+                    destination: destination,
+                    device: device,
+                    timeBudget: 5.0
+                )
+                status = report.status
+                hasMore = report.hasMore
+                fields["status"] = report.status
+                fields["scanned"] = report.scanned
+                fields["inserted"] = report.inserted
+                fields["total_archived"] = report.totalArchived
+                fields["has_more"] = report.hasMore
+                fields["elapsed_ms"] = report.elapsedMS
+                var sourceSummary: [String: [String: Any]] = [:]
+                for (name, st) in report.bySource {
+                    sourceSummary[name] = [
+                        "status": st.status,
+                        "scanned": st.scanned,
+                        "inserted": st.inserted,
+                        "has_more": st.hasMore,
+                    ]
+                }
+                fields["by_source"] = sourceSummary
+                if report.status == "imported" {
+                    fields["archive"] = "prompts/prompts.sqlite"
+                }
+            } catch {
+                failed = true
+                let failure = String(describing: error)
+                fields["status"] = "error"; fields["error"] = failure
+                fputs("AI Prompt Archive import failed: \(failure)\n", stderr)
+            }
+            DispatchQueue.main.async {
+                guard let self, self.generation == currentGeneration else { return }
+                self.aiPromptsBusy = false
+                if hasMore && status == "imported" {
+                    self.nextAIPrompts = Date().addingTimeInterval(15)
+                } else if failed {
+                    self.nextAIPrompts = Date().addingTimeInterval(5 * 60)
+                }
+                defer { self.scheduleTick() }
+                let now = Date()
+                let isMissing = (status == "source_missing")
+                let shouldEmit: Bool
+                if isMissing {
+                    shouldEmit = (self.lastAIPromptsStatus != status) || now.timeIntervalSince(self.lastAIPromptsMissingLoggedAt) >= 4 * 3600
+                    if shouldEmit { self.lastAIPromptsMissingLoggedAt = now }
+                } else {
+                    shouldEmit = true
+                }
+                self.lastAIPromptsStatus = status
                 if shouldEmit && self.tracker.collectorsAllowed {
                     self.record(.metadata, fields)
                 }
